@@ -4035,9 +4035,9 @@ public partial class PathExecutor
 
     private async Task AfterMoveToTarget(WaypointForTrack waypoint, Waypoint? nextWaypoint = null)
     {
-        if (PathingArtifactPickupContext.ShouldSkipKazuhaCombatScript(waypoint))
+        if (PathingArtifactPickupContext.ShouldSkipArtifactCollectCombatScript(waypoint))
         {
-            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过万叶简易策略：{ActionParams}", waypoint.ActionParams);
+            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色简易策略：{ActionParams}", waypoint.ActionParams);
             return;
         }
 

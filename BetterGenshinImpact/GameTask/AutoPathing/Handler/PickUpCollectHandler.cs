@@ -61,7 +61,7 @@ public class PickUpCollectHandler : IActionHandler
 
         Avatar? picker = null;
         var commandsList = new List<string>();
-        var skipKazuha = PathingArtifactPickupContext.ShouldSkipCurrentWaypointKazuhaStrategy();
+        var skipArtifactCollectStrategy = PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy();
         
         if (waypointForTrack != null)
         {
@@ -89,7 +89,7 @@ public class PickUpCollectHandler : IActionHandler
                 // 1、ActionParams没填参数，尝试选择，如果找到，后续会执行第一个找到该角色的相关命令
                 foreach (var characterName in CharacterNames)
                 {
-                    if (skipKazuha && PathingArtifactPickupContext.IsKazuhaCommand(characterName))
+                    if (skipArtifactCollectStrategy && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(characterName))
                     {
                         continue;
                     }
@@ -112,9 +112,10 @@ public class PickUpCollectHandler : IActionHandler
                 return;
             }
 
-            if (skipKazuha && PathingArtifactPickupContext.IsKazuhaCommand(commands))
+            if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
+                && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(commands))
             {
-                Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过万叶聚物策略：{Command}", commands);
+                Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色策略：{Command}", commands);
                 continue;
             }
             
@@ -135,6 +136,13 @@ public class PickUpCollectHandler : IActionHandler
             }
             else
             {
+                continue;
+            }
+
+            if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
+                && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(commands))
+            {
+                Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，执行前跳过聚物角色策略：{Command}", commands);
                 continue;
             }
             
@@ -206,6 +214,13 @@ public class PickUpCollectHandler : IActionHandler
                     var avatar = combatScenes.SelectAvatar(command.Name);
                     if (avatar != null)
                     {
+                        if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
+                            && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(command.Name))
+                        {
+                            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，动作执行前跳过聚物角色策略：{Command}", command.Name);
+                            return;
+                        }
+
                         command.Execute(combatScenes);
                         foundAvatar = true;
                     }

@@ -15,7 +15,11 @@ internal static class PathingArtifactPickupContext
     };
 
     private static readonly string[] ArtifactNames = ["游医", "幸运儿", "冒险家"];
-    private const string KazuhaName = "枫原万叶";
+    private static readonly HashSet<string> StrategyCharacterNames = new(StringComparer.Ordinal)
+    {
+        "枫原万叶",
+        "琴"
+    };
 
     private static readonly object LockObject = new();
     private static readonly Dictionary<string, int> ArtifactPickupCounts = new();
@@ -86,34 +90,32 @@ internal static class PathingArtifactPickupContext
         }
     }
 
-    public static bool ShouldSkipKazuhaCombatScript(WaypointForTrack waypoint)
+    public static bool ShouldSkipArtifactCollectCombatScript(WaypointForTrack waypoint)
     {
         if (waypoint.Action != ActionEnum.CombatScript.Code || !HasCurrentWaypointDuplicateArtifact())
         {
             return false;
         }
 
-        return waypoint.CombatScript?.AvatarNames.Contains(KazuhaName) == true
-               || (waypoint.ActionParams?.Contains("万叶", StringComparison.OrdinalIgnoreCase) == true)
-               || (waypoint.ActionParams?.Contains("Kazuha", StringComparison.OrdinalIgnoreCase) == true);
+        return ContainsStrategyCharacter(waypoint.CombatScript?.AvatarNames)
+               || ContainsStrategyCharacterText(waypoint.ActionParams);
     }
 
-    public static bool ShouldSkipCurrentWaypointKazuhaStrategy()
+    public static bool ShouldSkipCurrentWaypointArtifactCollectStrategy()
     {
         return HasCurrentWaypointDuplicateArtifact();
     }
 
-    public static bool IsKazuhaCommand(string command)
+    public static bool IsArtifactCollectStrategyCommand(string command)
     {
         try
         {
             var alias = BetterGenshinImpact.GameTask.AutoFight.Config.DefaultAutoFightConfig.AvatarAliasToStandardName(GetCommandCharacterName(command));
-            return string.Equals(alias, KazuhaName, StringComparison.Ordinal);
+            return StrategyCharacterNames.Contains(alias);
         }
         catch
         {
-            return command.Contains("万叶", StringComparison.OrdinalIgnoreCase)
-                   || command.Contains("Kazuha", StringComparison.OrdinalIgnoreCase);
+            return ContainsStrategyCharacterText(command);
         }
     }
 
@@ -149,6 +151,32 @@ internal static class PathingArtifactPickupContext
         }
 
         return false;
+    }
+
+    private static bool ContainsStrategyCharacter(IEnumerable<string>? avatarNames)
+    {
+        if (avatarNames is null)
+        {
+            return false;
+        }
+
+        foreach (var avatarName in avatarNames)
+        {
+            if (StrategyCharacterNames.Contains(avatarName) || ContainsStrategyCharacterText(avatarName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsStrategyCharacterText(string? text)
+    {
+        return text?.Contains("万叶", StringComparison.OrdinalIgnoreCase) == true
+               || text?.Contains("Kazuha", StringComparison.OrdinalIgnoreCase) == true
+               || text?.Contains("琴", StringComparison.OrdinalIgnoreCase) == true
+               || text?.Contains("Jean", StringComparison.OrdinalIgnoreCase) == true;
     }
 
     private static string BuildWaypointKey(int segmentIndex, int waypointIndex, WaypointForTrack waypoint)
