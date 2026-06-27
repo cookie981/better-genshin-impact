@@ -4035,76 +4035,97 @@ public partial class PathExecutor
 
     private async Task AfterMoveToTarget(WaypointForTrack waypoint, Waypoint? nextWaypoint = null)
     {
-        if (PathingArtifactPickupContext.ShouldSkipArtifactCollectCombatScript(waypoint))
+        var filteredArtifactCollectStrategy = false;
+        var originalActionParams = waypoint.ActionParams;
+        var originalCombatScript = waypoint.CombatScript;
+        if (PathingArtifactPickupContext.TryFilterArtifactCollectCombatScript(waypoint, out var filteredActionParams, out var removedActionParams))
         {
-            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色简易策略：{ActionParams}", waypoint.ActionParams);
-            return;
-        }
-
-        if (waypoint.Action == ActionEnum.StopFlying.Code && HasSpecialFlightAction(waypoint))
-        {
-            await ExecuteSpecialFlightCombatScriptInOrderAsync(waypoint, nextWaypoint);
-            return;
-        }
-
-        if (waypoint.Action == ActionEnum.NahidaCollect.Code
-            || waypoint.Action == ActionEnum.PickAround.Code
-            || waypoint.Action == ActionEnum.Fight.Code
-            || waypoint.Action == ActionEnum.HydroCollect.Code
-            || waypoint.Action == ActionEnum.ElectroCollect.Code
-            || waypoint.Action == ActionEnum.AnemoCollect.Code
-            || waypoint.Action == ActionEnum.PyroCollect.Code
-            || waypoint.Action == ActionEnum.CombatScript.Code
-            || waypoint.Action == ActionEnum.Mining.Code
-            || waypoint.Action == ActionEnum.LinneaMining.Code
-            || waypoint.Action == ActionEnum.Fishing.Code
-            || waypoint.Action == ActionEnum.ExitAndRelogin.Code
-            || waypoint.Action == ActionEnum.EnterAndExitWonderland.Code
-            || waypoint.Action == ActionEnum.SetTime.Code
-            || waypoint.Action == ActionEnum.UseGadget.Code
-            || waypoint.Action == ActionEnum.PickUpCollect.Code)
-        {
-            if (waypoint.Action == ActionEnum.CombatScript.Code)
+            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色简易策略：{ActionParams}", removedActionParams);
+            if (string.IsNullOrWhiteSpace(filteredActionParams))
             {
-                if (HasSpecialFlightAction(waypoint))
-                {
-                    var specialFlightResult = await ExecuteSpecialFlightCombatScriptInOrderAsync(waypoint, nextWaypoint);
-                    if (specialFlightResult == SpecialFlightExecutionResult.Executed)
-                    {
-                        await Delay(PartyConfig.CombatScriptEndDelayMs > 0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
-                    }
-
-                    return;
-                }
-            }
-
-            var handler = ActionFactory.GetAfterHandler(waypoint.Action);
-            await handler.RunAsync(ct, waypoint, PartyConfig);
-            
-            //统计结束战斗的次数
-            if (waypoint.Action == ActionEnum.Fight.Code)
-            {
-                SuccessFight++;
-            }
-
-            if (PartyConfig.QuicklySkip && (_lastWaypoint?.Action == ActionEnum.Fight.Code || waypoint.Action == ActionEnum.Fight.Code || nextWaypoint?.Action == ActionEnum.Fight.Code))
-            {
-                if (nextWaypoint?.Type != WaypointType.Teleport.Code)
-                {
-                    return;
-                }
-                
-                await Delay(100, ct);
                 return;
             }
 
-            if (waypoint.Action == ActionEnum.CombatScript.Code)
+            waypoint.ActionParams = filteredActionParams;
+            waypoint.CombatScript = CombatScriptParser.ParseContext(filteredActionParams, false);
+            filteredArtifactCollectStrategy = true;
+        }
+
+        try
+        {
+            if (waypoint.Action == ActionEnum.StopFlying.Code && HasSpecialFlightAction(waypoint))
             {
-                await Delay(PartyConfig.CombatScriptEndDelayMs>0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
+                await ExecuteSpecialFlightCombatScriptInOrderAsync(waypoint, nextWaypoint);
+                return;
             }
-            else
+
+            if (waypoint.Action == ActionEnum.NahidaCollect.Code
+                || waypoint.Action == ActionEnum.PickAround.Code
+                || waypoint.Action == ActionEnum.Fight.Code
+                || waypoint.Action == ActionEnum.HydroCollect.Code
+                || waypoint.Action == ActionEnum.ElectroCollect.Code
+                || waypoint.Action == ActionEnum.AnemoCollect.Code
+                || waypoint.Action == ActionEnum.PyroCollect.Code
+                || waypoint.Action == ActionEnum.CombatScript.Code
+                || waypoint.Action == ActionEnum.Mining.Code
+                || waypoint.Action == ActionEnum.LinneaMining.Code
+                || waypoint.Action == ActionEnum.Fishing.Code
+                || waypoint.Action == ActionEnum.ExitAndRelogin.Code
+                || waypoint.Action == ActionEnum.EnterAndExitWonderland.Code
+                || waypoint.Action == ActionEnum.SetTime.Code
+                || waypoint.Action == ActionEnum.UseGadget.Code
+                || waypoint.Action == ActionEnum.PickUpCollect.Code)
             {
-                await Delay(895, ct);
+                if (waypoint.Action == ActionEnum.CombatScript.Code)
+                {
+                    if (HasSpecialFlightAction(waypoint))
+                    {
+                        var specialFlightResult = await ExecuteSpecialFlightCombatScriptInOrderAsync(waypoint, nextWaypoint);
+                        if (specialFlightResult == SpecialFlightExecutionResult.Executed)
+                        {
+                            await Delay(PartyConfig.CombatScriptEndDelayMs > 0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
+                        }
+
+                        return;
+                    }
+                }
+
+                var handler = ActionFactory.GetAfterHandler(waypoint.Action);
+                await handler.RunAsync(ct, waypoint, PartyConfig);
+
+                //统计结束战斗的次数
+                if (waypoint.Action == ActionEnum.Fight.Code)
+                {
+                    SuccessFight++;
+                }
+
+                if (PartyConfig.QuicklySkip && (_lastWaypoint?.Action == ActionEnum.Fight.Code || waypoint.Action == ActionEnum.Fight.Code || nextWaypoint?.Action == ActionEnum.Fight.Code))
+                {
+                    if (nextWaypoint?.Type != WaypointType.Teleport.Code)
+                    {
+                        return;
+                    }
+
+                    await Delay(100, ct);
+                    return;
+                }
+
+                if (waypoint.Action == ActionEnum.CombatScript.Code)
+                {
+                    await Delay(PartyConfig.CombatScriptEndDelayMs>0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
+                }
+                else
+                {
+                    await Delay(895, ct);
+                }
+            }
+        }
+        finally
+        {
+            if (filteredArtifactCollectStrategy)
+            {
+                waypoint.ActionParams = originalActionParams;
+                waypoint.CombatScript = originalCombatScript;
             }
         }
     }

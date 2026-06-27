@@ -90,15 +90,40 @@ internal static class PathingArtifactPickupContext
         }
     }
 
-    public static bool ShouldSkipArtifactCollectCombatScript(WaypointForTrack waypoint)
+    public static bool TryFilterArtifactCollectCombatScript(WaypointForTrack waypoint, out string filteredActionParams, out string removedActionParams)
     {
-        if (waypoint.Action != ActionEnum.CombatScript.Code || !HasCurrentWaypointDuplicateArtifact())
+        filteredActionParams = waypoint.ActionParams ?? string.Empty;
+        removedActionParams = string.Empty;
+
+        if (waypoint.Action != ActionEnum.CombatScript.Code
+            || !HasCurrentWaypointDuplicateArtifact()
+            || string.IsNullOrWhiteSpace(waypoint.ActionParams))
         {
             return false;
         }
 
-        return ContainsStrategyCharacter(waypoint.CombatScript?.AvatarNames)
-               || ContainsStrategyCharacterText(waypoint.ActionParams);
+        var keptParts = new List<string>();
+        var removedParts = new List<string>();
+        foreach (var part in waypoint.ActionParams.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (IsArtifactCollectStrategyCommand(part))
+            {
+                removedParts.Add(part);
+            }
+            else
+            {
+                keptParts.Add(part);
+            }
+        }
+
+        if (removedParts.Count == 0)
+        {
+            return false;
+        }
+
+        filteredActionParams = string.Join(';', keptParts);
+        removedActionParams = string.Join(';', removedParts);
+        return true;
     }
 
     public static bool ShouldSkipCurrentWaypointArtifactCollectStrategy()
@@ -145,24 +170,6 @@ internal static class PathingArtifactPickupContext
         foreach (var artifactName in ArtifactNames)
         {
             if (text.Contains(artifactName, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool ContainsStrategyCharacter(IEnumerable<string>? avatarNames)
-    {
-        if (avatarNames is null)
-        {
-            return false;
-        }
-
-        foreach (var avatarName in avatarNames)
-        {
-            if (StrategyCharacterNames.Contains(avatarName) || ContainsStrategyCharacterText(avatarName))
             {
                 return true;
             }
