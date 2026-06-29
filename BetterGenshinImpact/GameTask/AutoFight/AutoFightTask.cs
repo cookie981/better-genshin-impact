@@ -68,6 +68,8 @@ public class AutoFightTask : ISoloTask
     public static volatile  bool FightEndFlag = false;
     
     private static volatile bool _isExperiencePickup = false;
+    
+    private static readonly Regex MoraRewardTimeoutEndRegex = new(@"(?:摩拉|摩菈|摩|拉).{0,8}(400|600|1200|3000)", RegexOptions.Compiled);
 
     public static bool IsTpForRecover {get; set;} = false;
     
@@ -734,7 +736,14 @@ public class AutoFightTask : ISoloTask
         var round = 0; // 用于记录当前回合
         var fightEndFlag = false;
         var timeOutFlag = false;
+        var moraRewardTimeoutEndFlag = 0;
+        Task? moraRewardTimeoutEndTask = null;
         string lastFightName = "";
+        var moraRewardTimeoutEndEnabled = MoraRewardFightPointConfig.IsEnabledFor(FightWaypoint, out var moraRewardFightPointName);
+        if (moraRewardTimeoutEndEnabled)
+        {
+            Logger.LogInformation("当前战斗点命中摩拉奖励结束检测点位 {PointName}，启用摩拉奖励识别", moraRewardFightPointName);
+        }
 
         //统计切换人打架次数
         var countFight = 0;
@@ -892,6 +901,15 @@ public class AutoFightTask : ISoloTask
             _totolyEndCount = 0;
             _2ndEndFlag = false;
             LastEnemySeenAt = DateTime.UtcNow;
+            if (moraRewardTimeoutEndEnabled)
+            {
+                moraRewardTimeoutEndTask = StartMoraRewardTimeoutEndLoop(cts2.Token, mora =>
+                {
+                    Interlocked.Exchange(ref moraRewardTimeoutEndFlag, 1);
+                    TaskControl.Logger.LogInformation("识别到摩拉 x {Mora}，按超时逻辑结束战斗", mora);
+                    FightEndTotoly = true;
+                });
+            }
 
             // return-to-point-stale-prev-position-drift-fix (b) 战斗开始首帧播种：
             // 进入战斗、任何后台子任务（持续回点循环 / SeekAndFightAsync）首次 GetPosition 之前，
@@ -1638,6 +1656,19 @@ public class AutoFightTask : ISoloTask
         }, cts2.Token);
 
         await fightTask;
+        if (moraRewardTimeoutEndTask is not null)
+        {
+            var waitTask = await Task.WhenAny(moraRewardTimeoutEndTask, Task.Delay(500));
+            if (waitTask == moraRewardTimeoutEndTask && moraRewardTimeoutEndTask.IsFaulted)
+            {
+                Logger.LogWarning(moraRewardTimeoutEndTask.Exception, "摩拉奖励后台识别任务异常，已忽略");
+            }
+        }
+
+        if (Volatile.Read(ref moraRewardTimeoutEndFlag) == 1)
+        {
+            timeOutFlag = true;
+        }
 
         // === 共享战斗配额结束同步：解订阅 AllFightDone（subscribe-before-action 配对清理）===
         if (__onAllFightDone != null && __quorumCoordinator != null)
@@ -2371,6 +2402,113 @@ public class AutoFightTask : ISoloTask
         return (r >= 240 && r <= 255) &&
                (g >= 240 && g <= 255) &&
                (b >= 240 && b <= 255);
+    }
+    
+    private Task StartMoraRewardTimeoutEndLoop(CancellationToken token, Action<int> onFound)
+    {
+        return Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested && !FightEndTotoly)
+            {
+                try
+                {
+                    if (CheckMoraRewardForTimeoutEnd(out var mora))
+                    {
+                        onFound(mora);
+                        return;
+                    }
+
+                    await Task.Delay(200, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogDebug(ex, "摩拉奖励后台识别异常");
+                    await Task.Delay(200, token);
+                }
+            }
+        }, token);
+    }
+    
+    private bool CheckMoraRewardForTimeoutEnd(out int mora)
+    {
+        mora = 0;
+        
+        if (CheckMoraRewardByTemplate(out mora))
+        {
+            return true;
+        }
+        
+        return CheckMoraRewardByOcr(out mora);
+    }
+    
+    private bool CheckMoraRewardByTemplate(out int mora)
+    {
+        mora = 0;
+        
+        try
+        {
+            using var ra = CaptureToRectArea();
+            foreach (var moraRewardRa in AutoFightAssets.Instance.MoraRewardRas)
+            {
+                var found = ra.Find(moraRewardRa);
+                if (!found.IsExist())
+                {
+                    continue;
+                }
+                
+                return int.TryParse(moraRewardRa.Name?.Replace("mora_", ""), out mora);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "摩拉奖励模板识别异常");
+        }
+        
+        return false;
+    }
+    
+    private bool CheckMoraRewardByOcr(out int mora)
+    {
+        mora = 0;
+        
+        try
+        {
+            using var ra = CaptureToRectArea();
+            var rewardTextRect = new Rect(
+                (int)(ra.Width * 0.04),
+                (int)(ra.Height * 0.43),
+                (int)(ra.Width * 0.24),
+                (int)(ra.Height * 0.28));
+            using var rewardTextRegion = ra.Find(RecognitionObject.Ocr(rewardTextRect));
+            var text = rewardTextRegion.Text
+                .Replace(" ", "")
+                .Replace("　", "")
+                .Replace("×", "x")
+                .Replace("X", "x")
+                .Replace("O", "0")
+                .Replace("o", "0");
+            
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            
+            var match = MoraRewardTimeoutEndRegex.Match(text);
+            return match.Success && int.TryParse(match.Groups[1].Value, out mora);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "摩拉奖励识别异常");
+            return false;
+        }
     }
     
     //基于万叶经验值判断是否拾取

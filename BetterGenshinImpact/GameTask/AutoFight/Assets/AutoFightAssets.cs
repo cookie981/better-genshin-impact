@@ -2,6 +2,8 @@ using BetterGenshinImpact.Core.Recognition;
 using BetterGenshinImpact.GameTask.Model;
 using OpenCvSharp;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Model;
 
 
@@ -71,6 +73,7 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
     
     // 经验图标
     public RecognitionObject ExperienceRa;
+    public List<RecognitionObject> MoraRewardRas;
     
     private  Vanara.PInvoke.RECT _gameScreenSize = SystemControl.GetGameScreenRect(TaskContext.Instance().GameHandle);
 
@@ -430,6 +433,7 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
             RegionOfInterest = new Rect((int)(570 * AssetScale), (int)(490 * AssetScale), (int)(780 * AssetScale), (int)(110 * AssetScale)),
             DrawOnWindow = false
         }.InitTemplate();
+        MoraRewardRas = InitializeMoraRewardRecognitionObjects();
     }
     
     public RecognitionObject InitializeRecognitionObject(int experience)
@@ -457,6 +461,36 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
         }.InitTemplate();
         return  ExperienceRa;
     }  
+    
+    private List<RecognitionObject> InitializeMoraRewardRecognitionObjects()
+    {
+        var threshold = 0.86;
+        
+        if (_gameScreenSize.Width > 1920)
+        {
+            threshold = 0.65;
+        }
+        
+        var region = new Rect(
+            (int)(CaptureRect.Width * 0.1),
+            (int)(CaptureRect.Height * 0.48),
+            (int)(CaptureRect.Width * 0.12),
+            (int)(CaptureRect.Height * 0.18));
+        
+        return new[] { 400, 600, 1200, 3000 }
+            .Select(mora => new RecognitionObject
+            {
+                Name = "mora_" + mora,
+                RecognitionType = RecognitionTypes.TemplateMatch,
+                TemplateImageMat = GameTaskManager.LoadAssetImage("AutoFight", "mora_" + mora + ".png"),
+                RegionOfInterest = region,
+                UseMask = true,
+                Threshold = threshold,
+                DrawOnWindow = true,
+                DrawOnWindowPen = new Pen(Color.Lime, 2)
+            }.InitTemplate())
+            .ToList();
+    }
     
     public RecognitionObject InitializeCondensedResin(int condensedResinCount)
     {
