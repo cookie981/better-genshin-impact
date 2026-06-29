@@ -72,6 +72,11 @@ public class Avatar
     /// 元素战技检测锁
     /// </summary>
     private static readonly object SkillCheckLock = new object();
+    private const int SkirkShortSkillMaxHoldMs = 250;
+    private const int SkirkShortSkillDetectDelayMs = 300;
+    private const int SkirkShortSkillRetryTimes = 10;
+    private static readonly Lazy<Mat> ElementalSkillKeyTemplateLazy = new(() => GameTaskManager.LoadAssetImage("AutoFight", "e_key_icon.png"));
+    private DateTime _elementalSkillKeyDownTime = DateTime.MinValue;
 
     /// <summary>
     /// 玛薇卡摩托状态判定的色差阈值。色差小于该值判为摩托状态，大于等于判为非摩托状态。
@@ -1045,7 +1050,9 @@ public class Avatar
     /// </summary>
     public void UseSkill(bool hold = false,int retryTimes = 1)
     {
-        for (var i = 0; i < retryTimes; i++)
+        var skirkShortSkill = IsSkirkShortSkill(hold);
+        var effectiveRetryTimes = skirkShortSkill ? Math.Max(retryTimes, SkirkShortSkillRetryTimes + 1) : retryTimes;
+        for (var i = 0; i < effectiveRetryTimes; i++)
         {
             if (Ct is { IsCancellationRequested: true })
             {
@@ -1194,7 +1201,7 @@ public class Avatar
             }
             else
             {
-                Sleep(200, Ct);
+                Sleep(skirkShortSkill ? SkirkShortSkillDetectDelayMs : 200, Ct);
                 var region = CaptureToRectArea();
                 ThrowWhenDefeated(region, Ct);
             
@@ -1202,7 +1209,7 @@ public class Avatar
                 for (var attempt = 0; attempt < 2; attempt++)
                 {
                     if (attempt > 0) region = CaptureToRectArea(); // 非首次尝试时重新截图
-                    cd = AfterUseSkill(region);
+                    cd = skirkShortSkill ? GetSkirkShortSkillCurrentCd(region) : AfterUseSkill(region);
                     if (cd > 0) break;
                     Thread.Sleep(Name == "茜特菈莉"? 200:100);
                 }
@@ -1210,12 +1217,32 @@ public class Avatar
             
                 if (cd > 0)
                 {
+                    if (skirkShortSkill)
+                    {
+                        return;
+                    }
+
                     Logger.LogInformation(hold ? "{Name} 长按元素战技，cd:{Cd} 秒" : "{Name} 点按元素战技，cd:{Cd} 秒", Name,
                         Math.Round(cd, 2));
                     return;
-                } 
+                }
+
+                if (skirkShortSkill && i < effectiveRetryTimes - 1)
+                {
+                    Logger.LogInformation("{Name} 点按元素战技未检测到释放成功，重试 {Retry}/{RetryTimes}", Name, i + 1, SkirkShortSkillRetryTimes);
+                }
             }
         }
+
+        if (skirkShortSkill)
+        {
+            Logger.LogWarning("{Name} 点按元素战技重试{RetryTimes}次后仍未检测到释放成功", Name, SkirkShortSkillRetryTimes);
+        }
+    }
+
+    private bool IsSkirkShortSkill(bool hold)
+    {
+        return !hold && Name == "丝柯克";
     }
 
     /// <summary>
@@ -1252,6 +1279,95 @@ public class Avatar
         }
 
         return cd;
+    }
+
+    private double GetSkirkShortSkillCurrentCd(ImageRegion imageRegion)
+    {
+        var cd = GetSkillCurrentCd(imageRegion);
+        if (cd > 0)
+        {
+            LastSkillTime = DateTime.UtcNow;
+            return cd;
+        }
+
+        if (!HasElementalSkillKeyIcon(imageRegion))
+        {
+            LastSkillTime = DateTime.UtcNow;
+            OcrSkillCd = LastSkillTime.AddSeconds(CombatAvatar.SkillCd);
+            return CombatAvatar.SkillCd;
+        }
+
+        return 0;
+    }
+
+    private static bool HasElementalSkillKeyIcon(ImageRegion imageRegion)
+    {
+        var scale = TaskContext.Instance().SystemInfo.AssetScale;
+        var x = Math.Max(0, imageRegion.Width - (int)(280 * scale));
+        var y = Math.Max(0, imageRegion.Height - (int)(90 * scale));
+        var eKeyRect = new Rect(x, y, Math.Min((int)(160 * scale), imageRegion.Width - x),
+            Math.Min((int)(80 * scale), imageRegion.Height - y));
+        using var eRa = imageRegion.DeriveCrop(eKeyRect);
+        using var srcGray = ToGray(eRa.SrcMat);
+        using var templateGray = ToGray(ElementalSkillKeyTemplateLazy.Value);
+        using var result = new Mat();
+        Cv2.MatchTemplate(srcGray, templateGray, result, TemplateMatchModes.CCoeffNormed);
+        Cv2.MinMaxLoc(result, out _, out var maxValue, out _, out _);
+        return maxValue >= 0.65;
+    }
+
+    private static Mat ToGray(Mat mat)
+    {
+        return mat.Channels() switch
+        {
+            1 => mat.Clone(),
+            4 => mat.CvtColor(ColorConversionCodes.BGRA2GRAY),
+            _ => mat.CvtColor(ColorConversionCodes.BGR2GRAY)
+        };
+    }
+
+    private void ConfirmSkirkShortSkillAfterManualKeyUp()
+    {
+        if (TryDetectSkirkShortSkill(out _))
+        {
+            return;
+        }
+
+        for (var retry = 1; retry <= SkirkShortSkillRetryTimes; retry++)
+        {
+            Logger.LogInformation("{Name} 手写短按元素战技未检测到释放成功，重试 {Retry}/{RetryTimes}", Name, retry, SkirkShortSkillRetryTimes);
+            Simulation.SendInput.SimulateAction(GIActions.ElementalSkill);
+
+            if (TryDetectSkirkShortSkill(out _))
+            {
+                return;
+            }
+        }
+
+        Logger.LogWarning("{Name} 战技cd未更新", Name);
+    }
+
+    private bool TryDetectSkirkShortSkill(out double cd)
+    {
+        Thread.Sleep(SkirkShortSkillDetectDelayMs);
+        cd = 0;
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            using var region = CaptureToRectArea();
+            cd = GetSkirkShortSkillCurrentCd(region);
+
+            if (cd > 0)
+            {
+                return true;
+            }
+
+            if (attempt < 3)
+            {
+                Thread.Sleep(100);
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -1782,6 +1898,8 @@ public class Avatar
     public void KeyDown(string key)
     {
         var vk = KeyBindingsSettingsPageViewModel.MappingKey(User32Helper.ToVk(key));
+        var skirkShortSkillKey = vk == User32.VK.VK_E && IsSkirkShortSkill(false);
+
         switch (key)
         {
             case "VK_LBUTTON":
@@ -1800,6 +1918,11 @@ public class Avatar
                 Simulation.SendInput.Mouse.XButtonDown(0x0001);
                 break;
             default:
+                if (skirkShortSkillKey)
+                {
+                    _elementalSkillKeyDownTime = DateTime.UtcNow;
+                }
+
                 Simulation.SendInput.Keyboard.KeyDown(vk);
                 break;
         }
@@ -1829,6 +1952,31 @@ public class Avatar
                 Simulation.SendInput.Keyboard.KeyUp(vk);
                 if (vk == User32.VK.VK_E)
                 {
+                    var keyDownTime = _elementalSkillKeyDownTime;
+                    _elementalSkillKeyDownTime = DateTime.MinValue;
+                    if (IsSkirkShortSkill(false) &&
+                        keyDownTime != DateTime.MinValue &&
+                        (DateTime.UtcNow - keyDownTime).TotalMilliseconds < SkirkShortSkillMaxHoldMs)
+                    {
+                        if (Monitor.TryEnter(SkillCheckLock))
+                        {
+                            try
+                            {
+                                ConfirmSkirkShortSkillAfterManualKeyUp();
+                            }
+                            catch (Exception ex)
+                            {
+                                Logger.LogError(ex, "丝柯克短按元素战技检测异常");
+                            }
+                            finally
+                            {
+                                Monitor.Exit(SkillCheckLock);
+                            }
+                        }
+
+                        break;
+                    }
+
                     if (Monitor.TryEnter(SkillCheckLock))
                     {
                         try
@@ -1930,6 +2078,29 @@ public class Avatar
                 Simulation.SendInput.Mouse.XButtonClick(0x0001);
                 break;
             default:
+                if (vk == User32.VK.VK_E && IsSkirkShortSkill(false))
+                {
+                    Simulation.SendInput.Keyboard.KeyPress(vk);
+
+                    if (Monitor.TryEnter(SkillCheckLock))
+                    {
+                        try
+                        {
+                            ConfirmSkirkShortSkillAfterManualKeyUp();
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogError(ex, "丝柯克短按元素战技检测异常");
+                        }
+                        finally
+                        {
+                            Monitor.Exit(SkillCheckLock);
+                        }
+                    }
+
+                    break;
+                }
+
                 Simulation.SendInput.Keyboard.KeyPress(vk);
                 if (vk == User32.VK.VK_E)
                 {
