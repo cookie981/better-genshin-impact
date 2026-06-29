@@ -37,7 +37,7 @@ public class BgiOnnxFactory
         var config = GetConfig();
         if (config.AutoAppendCudaPath) AppendCudaPath();
 
-        if (string.IsNullOrWhiteSpace(config.AdditionalPath))
+        if (!string.IsNullOrWhiteSpace(config.AdditionalPath))
             AppendPath(config.AdditionalPath.Split(Path.PathSeparator));
 
 
@@ -106,8 +106,28 @@ public class BgiOnnxFactory
             case InferenceDeviceType.Cpu:
                 return [ProviderType.Cpu];
             case InferenceDeviceType.GpuDirectMl:
+            {
+                List<ProviderType> list = [];
+                SessionOptions? testSession = null;
+                try
+                {
+                    testSession = new SessionOptions();
+                    testSession.AppendExecutionProvider_DML(DmlDeviceId);
+                    list.Add(ProviderType.Dml);
+                }
+                catch (Exception e)
+                {
+                    _logger.LogWarning("[init]无法加载DML，回退到CPU处理。({Err})", e.Message);
+                }
+                finally
+                {
+                    testSession?.Dispose();
+                }
+
                 //只用dml不加cpu的话在很多场景下性能很差。
-                return [ProviderType.Dml, ProviderType.Cpu];
+                list.Add(ProviderType.Cpu);
+                return list.ToArray();
+            }
             case InferenceDeviceType.Gpu:
             {
                 List<ProviderType> list = [];
@@ -303,12 +323,24 @@ public class BgiOnnxFactory
     public BgiYoloPredictor CreateYoloPredictor(BgiOnnxModel model)
     {
         // logger.LogDebug("[Yolo]创建yolo预测器，模型: {ModelName}", model.Name);
-        if (!EnableCache) return new BgiYoloPredictor(model, model.ModalPath, CreateSessionOptions(model, false));
+        if (!EnableCache) return CreateYoloPredictor(model, model.ModalPath, false);
 
         var cached = GetCached(model);
         return cached == null
-            ? new BgiYoloPredictor(model, model.ModalPath, CreateSessionOptions(model, true))
-            : new BgiYoloPredictor(model, cached, CreateSessionOptions(model, false));
+            ? CreateYoloPredictor(model, model.ModalPath, true)
+            : CreateYoloPredictor(model, cached, false);
+    }
+
+    private BgiYoloPredictor CreateYoloPredictor(BgiOnnxModel model, string modelPath, bool genCache)
+    {
+        var providerTypes = GetEffectiveProviderTypes(null);
+        return new BgiYoloPredictor(
+            model,
+            modelPath,
+            () => CreateSessionOptions(model, genCache, providerTypes),
+            ShouldFallbackToCpu(providerTypes) ? () => CreateSessionOptions(model, false, [ProviderType.Cpu]) : null,
+            _logger,
+            string.Join(",", providerTypes.Select<ProviderType, string>(Enum.GetName!)));
     }
 
     /// <summary>
@@ -324,12 +356,27 @@ public class BgiOnnxFactory
         if (CpuOcr && ocr) providerTypes = [ProviderType.Cpu];
 
         if (!EnableCache)
-            return new InferenceSession(model.ModalPath, CreateSessionOptions(model, false, providerTypes));
+            return CreateInferenceSessionWithFallback(model, model.ModalPath, false, providerTypes);
 
         var cached = GetCached(model, providerTypes);
         return cached == null
-            ? new InferenceSession(model.ModalPath, CreateSessionOptions(model, true, providerTypes))
-            : new InferenceSession(cached, CreateSessionOptions(model, false, providerTypes));
+            ? CreateInferenceSessionWithFallback(model, model.ModalPath, true, providerTypes)
+            : CreateInferenceSessionWithFallback(model, cached, false, providerTypes);
+    }
+
+    private InferenceSession CreateInferenceSessionWithFallback(BgiOnnxModel model, string modelPath, bool genCache,
+        ProviderType[]? forcedProvider = null)
+    {
+        var providerTypes = GetEffectiveProviderTypes(forcedProvider);
+        try
+        {
+            return new InferenceSession(modelPath, CreateSessionOptions(model, genCache, providerTypes));
+        }
+        catch (Exception e) when (ShouldFallbackToCpu(providerTypes))
+        {
+            _logger.LogWarning(e, "[ONNX]使用 {Providers} 加载模型 {ModelName} 失败，回退到CPU", string.Join(",", providerTypes.Select<ProviderType, string>(Enum.GetName!)), model.Name);
+            return new InferenceSession(modelPath, CreateSessionOptions(model, false, [ProviderType.Cpu]));
+        }
     }
 
     /// <summary>
@@ -393,8 +440,7 @@ public class BgiOnnxFactory
         ProviderType[]? forcedProvider = null)
     {
         var sessionOptions = new SessionOptions();
-        foreach (var type in
-                 forcedProvider is null || forcedProvider.Length == 0 ? ProviderTypes : forcedProvider)
+        foreach (var type in GetEffectiveProviderTypes(forcedProvider))
             try
             {
                 switch (type)
@@ -453,6 +499,16 @@ public class BgiOnnxFactory
         if (!Directory.Exists(optPath)) Directory.CreateDirectory(optPath);
         sessionOptions.OptimizedModelFilePath = Path.Combine(optPath, Path.GetFileName(model.ModalPath));
         return sessionOptions;
+    }
+
+    private ProviderType[] GetEffectiveProviderTypes(ProviderType[]? forcedProvider)
+    {
+        return forcedProvider is null || forcedProvider.Length == 0 ? ProviderTypes : forcedProvider;
+    }
+
+    private static bool ShouldFallbackToCpu(ProviderType[] providerTypes)
+    {
+        return providerTypes.Any(type => type != ProviderType.Cpu);
     }
 
 
