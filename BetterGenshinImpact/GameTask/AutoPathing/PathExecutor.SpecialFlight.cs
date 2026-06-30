@@ -95,6 +95,7 @@ public partial class PathExecutor
     private const int SpecialFlightLandingStuckStillMs = 400;
     private const int SpecialFlightLandingStuckJumpCooldownMs = 1800;
     private const double SpecialFlightLandingStuckMoveDistance = 0.3;
+    private const double SpecialFlightLandingStuckSuppressDistance = 0.8;
 
     // 特殊飞行状态机分三组状态：
     // 1. 本轮飞行状态：当前动作、角色、跳点目标、飞行监控和按键控制。
@@ -1156,6 +1157,12 @@ public partial class PathExecutor
         var now = DateTime.UtcNow;
         if (isSpecialFlightFlying || _specialFlightMonitorEnabled)
         {
+            return;
+        }
+
+        if (distance < SpecialFlightLandingStuckSuppressDistance)
+        {
+            ClearSpecialFlightLandingStuckWatch();
             return;
         }
 
