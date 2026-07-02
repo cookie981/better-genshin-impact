@@ -73,6 +73,7 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
     
     // 经验图标
     public RecognitionObject ExperienceRa;
+    public List<RecognitionObject> ExperienceRewardRas;
     public List<RecognitionObject> MoraRewardRas;
     
     private  Vanara.PInvoke.RECT _gameScreenSize = SystemControl.GetGameScreenRect(TaskContext.Instance().GameHandle);
@@ -433,6 +434,7 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
             RegionOfInterest = new Rect((int)(570 * AssetScale), (int)(490 * AssetScale), (int)(780 * AssetScale), (int)(110 * AssetScale)),
             DrawOnWindow = false
         }.InitTemplate();
+        ExperienceRewardRas = InitializeExperienceRewardRecognitionObjects();
         MoraRewardRas = InitializeMoraRewardRecognitionObjects();
     }
     
@@ -454,13 +456,20 @@ public class AutoFightAssets : BaseAssets<AutoFightAssets>
             Name = experience.ToString(),
             RecognitionType = RecognitionTypes.TemplateMatch,
             TemplateImageMat = GameTaskManager.LoadAssetImage("AutoFight", "experience_" + experience + ".png"),
-            RegionOfInterest = new Rect((int)(CaptureRect.Width*0.145),(int)(CaptureRect.Height*0.5), (int)(CaptureRect.Width*0.02), (int)(CaptureRect.Height*0.22)),
+            RegionOfInterest = new Rect((int)(CaptureRect.Width*0.145),(int)(CaptureRect.Height*0.5), (int)(CaptureRect.Width*0.03), (int)(CaptureRect.Height*0.08)),
             UseMask = true,
             Threshold = threshold,
             DrawOnWindow = true,
         }.InitTemplate();
         return  ExperienceRa;
     }  
+
+    private List<RecognitionObject> InitializeExperienceRewardRecognitionObjects()
+    {
+        return new[] { 180, 120, 60, 58, 57 }
+            .Select(InitializeRecognitionObject)
+            .ToList();
+    }
     
     private List<RecognitionObject> InitializeMoraRewardRecognitionObjects()
     {

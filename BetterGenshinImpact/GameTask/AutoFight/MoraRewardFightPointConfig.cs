@@ -19,9 +19,10 @@ internal class MoraRewardFightPointConfig
     [JsonProperty("points")]
     public List<MoraRewardFightPoint> Points { get; set; } = [];
 
-    public static bool IsEnabledFor(WaypointForTrack? waypoint, out string matchedPointName)
+    public static bool IsEnabledFor(WaypointForTrack? waypoint, out string matchedPointName, out RewardEndDetectionType rewardType)
     {
         matchedPointName = "";
+        rewardType = RewardEndDetectionType.Mora;
         if (waypoint is null)
         {
             return false;
@@ -52,6 +53,7 @@ internal class MoraRewardFightPointConfig
             matchedPointName = string.IsNullOrWhiteSpace(point.Name)
                 ? $"{point.MapName}({point.X:F1},{point.Y:F1})"
                 : point.Name;
+            rewardType = point.GetRewardType();
             return true;
         }
 
@@ -76,7 +78,7 @@ internal class MoraRewardFightPointConfig
         }
         catch (Exception ex)
         {
-            Logger.LogWarning(ex, "读取摩拉奖励战斗点配置失败，已跳过本场摩拉奖励识别。Path={Path}", path);
+            Logger.LogWarning(ex, "读取奖励战斗点配置失败，已跳过本场奖励识别。Path={Path}", path);
             return new MoraRewardFightPointConfig();
         }
     }
@@ -92,6 +94,17 @@ internal class MoraRewardFightPointConfig
                     Enabled = false,
                     Name = "示例：填入需要启用摩拉识别结束战斗的战斗点",
                     MapName = "Teyvat",
+                    RewardType = "mora",
+                    X = 0,
+                    Y = 0,
+                    Radius = FallbackRadius
+                },
+                new MoraRewardFightPoint
+                {
+                    Enabled = false,
+                    Name = "示例：填入需要启用经验值识别结束战斗的战斗点",
+                    MapName = "Teyvat",
+                    RewardType = "experience",
                     X = 0,
                     Y = 0,
                     Radius = FallbackRadius
@@ -112,6 +125,9 @@ internal class MoraRewardFightPoint
     [JsonProperty("map_name")]
     public string MapName { get; set; } = "";
 
+    [JsonProperty("reward_type")]
+    public string RewardType { get; set; } = "mora";
+
     [JsonProperty("x")]
     public double X { get; set; }
 
@@ -120,4 +136,19 @@ internal class MoraRewardFightPoint
 
     [JsonProperty("radius")]
     public double Radius { get; set; }
+
+    public RewardEndDetectionType GetRewardType()
+    {
+        return (RewardType ?? "").Trim().ToLowerInvariant() switch
+        {
+            "exp" or "experience" or "经验" or "经验值" => RewardEndDetectionType.Experience,
+            _ => RewardEndDetectionType.Mora
+        };
+    }
+}
+
+internal enum RewardEndDetectionType
+{
+    Mora,
+    Experience
 }
