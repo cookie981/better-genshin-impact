@@ -71,6 +71,11 @@ public partial class PathExecutor
     private string _hurryOnAvatar = "";
     private bool _MwkFly = true;
     private readonly ReturnMainUiTask _returnMainUiTask = new();
+    private static readonly object AutoEatInitializationLock = new();
+    private static bool _autoEatInitializationCacheEnabled;
+    private static bool _autoEatInitializationTokenSet;
+    private static CancellationToken _autoEatInitializationToken;
+    private static int _autoEatInitializationAutoEatCount = 3;
     
     public PathingPartyConfig PartyConfig
     {
@@ -84,6 +89,26 @@ public partial class PathExecutor
         _rotateTask = new(ct);
         this.ct = ct;
         pathExecutorSuspend = new PathExecutorSuspend(this);
+    }
+
+    public static void BeginAutoEatInitializationCacheScope()
+    {
+        lock (AutoEatInitializationLock)
+        {
+            _autoEatInitializationCacheEnabled = true;
+            _autoEatInitializationTokenSet = false;
+            _autoEatInitializationAutoEatCount = 3;
+        }
+    }
+
+    public static void EndAutoEatInitializationCacheScope()
+    {
+        lock (AutoEatInitializationLock)
+        {
+            _autoEatInitializationCacheEnabled = false;
+            _autoEatInitializationTokenSet = false;
+            _autoEatInitializationAutoEatCount = 3;
+        }
     }
     
     /// <summary>
@@ -383,7 +408,23 @@ public partial class PathExecutor
         await Delay(100, ct);
         Navigation.WarmUp(task.Info.MapMatchMethod);
         
-        await InitializeAutoEat();//初始化自动吃药
+        if (PartyConfig.AutoEatEnabled)
+        {
+            if (ShouldInitializeAutoEatForCurrentRun())
+            {
+                await InitializeAutoEat();//初始化自动吃药
+                SaveAutoEatInitializationResult();
+            }
+            else
+            {
+                RestoreAutoEatInitializationResult();
+                Logger.LogDebug("自动吃药：本次地图追踪运行已完成营养袋初始化检查，跳过重复检查");
+            }
+        }
+        else
+        {
+            PathingConditionConfig.AutoEatCount = 3;
+        }
         PathingConditionConfig.PartyConfigBackUp = PartyConfig;
         // Logger.LogError("开始寻路{t1}-{t2}",PathingConditionConfig.PartyConfigBackUp.RecoverAvatarIndex,PartyConfig.RecoverAvatarIndex);
 
@@ -1544,6 +1585,55 @@ public partial class PathExecutor
                 PathingConditionConfig.AutoEatCount = 0;
                 // Logger.LogInformation("自动吃药：已发现营养袋，自动吃药{text}", "开启");
             }
+        }
+    }
+
+    private bool ShouldInitializeAutoEatForCurrentRun()
+    {
+        if (!IsAutoEatInitializationCacheEnabled())
+        {
+            return true;
+        }
+
+        if (!ct.CanBeCanceled)
+        {
+            return true;
+        }
+
+        lock (AutoEatInitializationLock)
+        {
+            if (_autoEatInitializationTokenSet && _autoEatInitializationToken.Equals(ct))
+            {
+                return false;
+            }
+
+            _autoEatInitializationToken = ct;
+            _autoEatInitializationTokenSet = true;
+            return true;
+        }
+    }
+
+    private static bool IsAutoEatInitializationCacheEnabled()
+    {
+        lock (AutoEatInitializationLock)
+        {
+            return _autoEatInitializationCacheEnabled;
+        }
+    }
+
+    private static void SaveAutoEatInitializationResult()
+    {
+        lock (AutoEatInitializationLock)
+        {
+            _autoEatInitializationAutoEatCount = PathingConditionConfig.AutoEatCount;
+        }
+    }
+
+    private static void RestoreAutoEatInitializationResult()
+    {
+        lock (AutoEatInitializationLock)
+        {
+            PathingConditionConfig.AutoEatCount = _autoEatInitializationAutoEatCount;
         }
     }
     

@@ -12,6 +12,7 @@ using BetterGenshinImpact.Core.Script.Dependence;
 using BetterGenshinImpact.Core.Script.Group;
 using BetterGenshinImpact.Core.Script.Project;
 using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.AutoPathing;
 using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.AutoPathing.Model;
 using BetterGenshinImpact.GameTask.Common;
@@ -177,10 +178,11 @@ public partial class ScriptService : IScriptService
         {
             _projectExecutionCount.Clear();
         }
-
-
-        await new TaskRunner()
-            .RunThreadAsync(async () =>
+        PathExecutor.BeginAutoEatInitializationCacheScope();
+        try
+        {
+            await new TaskRunner()
+                .RunThreadAsync(async () =>
             {
                 var stopwatch = new Stopwatch();
                 int projectIndex = -1;
@@ -439,6 +441,11 @@ public partial class ScriptService : IScriptService
                     }
                 }
             });
+        }
+        finally
+        {
+            PathExecutor.EndAutoEatInitializationCacheScope();
+        }
         
 
         // 还原定时器
