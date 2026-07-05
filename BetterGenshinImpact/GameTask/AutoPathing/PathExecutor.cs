@@ -4130,7 +4130,9 @@ public partial class PathExecutor
         var originalCombatScript = waypoint.CombatScript;
         if (PathingArtifactPickupContext.TryFilterArtifactCollectCombatScript(waypoint, out var filteredActionParams, out var removedActionParams))
         {
-            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色简易策略：{ActionParams}", removedActionParams);
+            Logger.LogInformation("检测到当前点位{Summary}，跳过聚物角色简易策略：{ActionParams}",
+                PathingArtifactPickupContext.GetCurrentWaypointArtifactCollectSummary(),
+                removedActionParams);
             if (string.IsNullOrWhiteSpace(filteredActionParams))
             {
                 return;

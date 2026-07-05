@@ -23,6 +23,7 @@ internal static class PathingArtifactPickupContext
 
     private static readonly object LockObject = new();
     private static readonly Dictionary<string, int> ArtifactPickupCounts = new();
+    private static readonly Dictionary<string, int> InvestigateCounts = new();
     private static string? _currentWaypointKey;
 
     public static void Reset()
@@ -31,6 +32,7 @@ internal static class PathingArtifactPickupContext
         {
             _currentWaypointKey = null;
             ArtifactPickupCounts.Clear();
+            InvestigateCounts.Clear();
         }
     }
 
@@ -49,7 +51,14 @@ internal static class PathingArtifactPickupContext
 
     public static bool RecordPickupText(string text)
     {
-        if (!IsEnabledForCurrentScript() || !ContainsArtifactName(text))
+        if (!IsEnabledForCurrentScript())
+        {
+            return false;
+        }
+
+        var containsArtifact = ContainsArtifactName(text);
+        var containsInvestigate = ContainsInvestigateText(text);
+        if (!containsArtifact && !containsInvestigate)
         {
             return false;
         }
@@ -61,9 +70,19 @@ internal static class PathingArtifactPickupContext
                 return false;
             }
 
-            ArtifactPickupCounts.TryGetValue(_currentWaypointKey, out var count);
-            ArtifactPickupCounts[_currentWaypointKey] = count + 1;
-            return count + 1 >= 2;
+            if (containsInvestigate)
+            {
+                InvestigateCounts.TryGetValue(_currentWaypointKey, out var investigateCount);
+                InvestigateCounts[_currentWaypointKey] = investigateCount + 1;
+            }
+
+            if (containsArtifact)
+            {
+                ArtifactPickupCounts.TryGetValue(_currentWaypointKey, out var artifactCount);
+                ArtifactPickupCounts[_currentWaypointKey] = artifactCount + 1;
+            }
+
+            return HasCurrentWaypointEnoughArtifactsLocked();
         }
     }
 
@@ -96,7 +115,7 @@ internal static class PathingArtifactPickupContext
         removedActionParams = string.Empty;
 
         if (waypoint.Action != ActionEnum.CombatScript.Code
-            || !HasCurrentWaypointDuplicateArtifact()
+            || !HasCurrentWaypointEnoughArtifacts()
             || string.IsNullOrWhiteSpace(waypoint.ActionParams))
         {
             return false;
@@ -128,7 +147,22 @@ internal static class PathingArtifactPickupContext
 
     public static bool ShouldSkipCurrentWaypointArtifactCollectStrategy()
     {
-        return HasCurrentWaypointDuplicateArtifact();
+        return HasCurrentWaypointEnoughArtifacts();
+    }
+
+    public static string GetCurrentWaypointArtifactCollectSummary()
+    {
+        lock (LockObject)
+        {
+            if (_currentWaypointKey is null)
+            {
+                return "调查0次，目标圣遗物0次";
+            }
+
+            InvestigateCounts.TryGetValue(_currentWaypointKey, out var investigateCount);
+            ArtifactPickupCounts.TryGetValue(_currentWaypointKey, out var artifactCount);
+            return $"调查{investigateCount}次，目标圣遗物{artifactCount}次";
+        }
     }
 
     public static bool IsArtifactCollectStrategyCommand(string command)
@@ -144,7 +178,7 @@ internal static class PathingArtifactPickupContext
         }
     }
 
-    private static bool HasCurrentWaypointDuplicateArtifact()
+    private static bool HasCurrentWaypointEnoughArtifacts()
     {
         if (!IsEnabledForCurrentScript())
         {
@@ -153,10 +187,30 @@ internal static class PathingArtifactPickupContext
 
         lock (LockObject)
         {
-            return _currentWaypointKey is not null
-                   && ArtifactPickupCounts.TryGetValue(_currentWaypointKey, out var count)
-                   && count >= 2;
+            return HasCurrentWaypointEnoughArtifactsLocked();
         }
+    }
+
+    internal static bool ShouldSkipArtifactCollectStrategy(int artifactCount, int investigateCount)
+    {
+        if (artifactCount < 2)
+        {
+            return false;
+        }
+
+        return artifactCount >= Math.Max(1, investigateCount) * 2;
+    }
+
+    private static bool HasCurrentWaypointEnoughArtifactsLocked()
+    {
+        if (_currentWaypointKey is null)
+        {
+            return false;
+        }
+
+        ArtifactPickupCounts.TryGetValue(_currentWaypointKey, out var artifactCount);
+        InvestigateCounts.TryGetValue(_currentWaypointKey, out var investigateCount);
+        return ShouldSkipArtifactCollectStrategy(artifactCount, investigateCount);
     }
 
     private static bool IsEnabledForCurrentScript()
@@ -176,6 +230,11 @@ internal static class PathingArtifactPickupContext
         }
 
         return false;
+    }
+
+    private static bool ContainsInvestigateText(string text)
+    {
+        return text.Contains("调查", StringComparison.Ordinal);
     }
 
     private static bool ContainsStrategyCharacterText(string? text)

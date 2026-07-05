@@ -115,7 +115,9 @@ public class PickUpCollectHandler : IActionHandler
             if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
                 && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(commands))
             {
-                Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，跳过聚物角色策略：{Command}", commands);
+                Logger.LogInformation("检测到当前点位{Summary}，跳过聚物角色策略：{Command}",
+                    PathingArtifactPickupContext.GetCurrentWaypointArtifactCollectSummary(),
+                    commands);
                 continue;
             }
             
@@ -142,7 +144,9 @@ public class PickUpCollectHandler : IActionHandler
             if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
                 && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(commands))
             {
-                Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，执行前跳过聚物角色策略：{Command}", commands);
+                Logger.LogInformation("检测到当前点位{Summary}，执行前跳过聚物角色策略：{Command}",
+                    PathingArtifactPickupContext.GetCurrentWaypointArtifactCollectSummary(),
+                    commands);
                 continue;
             }
             
@@ -217,7 +221,9 @@ public class PickUpCollectHandler : IActionHandler
                         if (PathingArtifactPickupContext.ShouldSkipCurrentWaypointArtifactCollectStrategy()
                             && PathingArtifactPickupContext.IsArtifactCollectStrategyCommand(command.Name))
                         {
-                            Logger.LogInformation("检测到同点位拾取了两次目标圣遗物，动作执行前跳过聚物角色策略：{Command}", command.Name);
+                            Logger.LogInformation("检测到当前点位{Summary}，动作执行前跳过聚物角色策略：{Command}",
+                                PathingArtifactPickupContext.GetCurrentWaypointArtifactCollectSummary(),
+                                command.Name);
                             return;
                         }
 
