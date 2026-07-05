@@ -43,6 +43,15 @@ public class AutoFightTask : ISoloTask
 {
     public string Name => "自动战斗";
 
+    private static bool IsExpectedCancellationException(Exception ex)
+    {
+        return ex is OperationCanceledException
+                   or ObjectDisposedException
+                   or BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception.NormalEndException
+               || ex is AggregateException aggregateException
+               && aggregateException.Flatten().InnerExceptions.Any(IsExpectedCancellationException);
+    }
+
     private readonly AutoFightParam _taskParam;
 
     private readonly CombatScriptBag _combatScriptBag;
@@ -1459,6 +1468,10 @@ public class AutoFightTask : ISoloTask
                                     {
                                         // 任务已取消，忽略
                                     }
+                                    catch (Exception ex) when (IsExpectedCancellationException(ex))
+                                    {
+                                        // 任务已取消，忽略
+                                    }
                                     catch (Exception ex)
                                     {
                                         Logger.LogWarning(ex, "异步战斗结束检测异常");
@@ -1489,6 +1502,10 @@ public class AutoFightTask : ISoloTask
                                     FightEndTotoly = true;
                                     fightEndFlag = true;
                                 }
+                            }
+                            catch (Exception ex) when (IsExpectedCancellationException(ex))
+                            {
+                                // 任务已取消，忽略
                             }
                             catch (Exception ex)
                             {
@@ -1545,6 +1562,10 @@ public class AutoFightTask : ISoloTask
                                         // Token已释放，忽略
                                     }
                                     catch (OperationCanceledException)
+                                    {
+                                        // 任务已取消，忽略
+                                    }
+                                    catch (Exception ex) when (IsExpectedCancellationException(ex))
                                     {
                                         // 任务已取消，忽略
                                     }
@@ -1606,6 +1627,10 @@ public class AutoFightTask : ISoloTask
                                             // Token已释放，忽略
                                         }
                                         catch (OperationCanceledException)
+                                        {
+                                            // 任务已取消，忽略
+                                        }
+                                        catch (Exception ex) when (IsExpectedCancellationException(ex))
                                         {
                                             // 任务已取消，忽略
                                         }
