@@ -4139,7 +4139,7 @@ public partial class PathExecutor
             }
 
             waypoint.ActionParams = filteredActionParams;
-            waypoint.CombatScript = CombatScriptParser.ParseContext(filteredActionParams, false);
+            waypoint.CombatScript = CombatScriptParser.ParseContext(ExpandSpecialFlightControlShortcutsInActionParams(filteredActionParams), false);
             filteredArtifactCollectStrategy = true;
         }
 

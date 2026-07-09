@@ -36,6 +36,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Vanara.PInvoke;
@@ -60,6 +61,7 @@ public partial class PathExecutor
     // 多角色路线仍以脚本片段开头的角色名为准，避免把 A 角色的 via/drop 匹配给 B 角色。
     private static readonly string[] SpecialFlightAvatarNames = ["恰斯卡", "流浪者", "伊法"];
     private static string DefaultSpecialFlightAvatarName => SpecialFlightAvatarNames[0];
+    private static readonly Regex SpecialFlightControlShortcutRegex = new(@"\b(?<key>ctrl|space)\s*\(\s*(?<seconds>(?:\d+(?:\.\d+)?)|(?:\.\d+))\s*\)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     // 路线坐标距离阈值：靠近特殊飞行动作点时提前转向和预读动作。
     // 预读只保存“这个点是什么特殊动作”，不提前按键；真正按键仍在到点后执行。
@@ -2218,7 +2220,7 @@ public partial class PathExecutor
 
         try
         {
-            var combatScript = CombatScriptParser.ParseContext(segment, false);
+            var combatScript = CombatScriptParser.ParseContext(ExpandSpecialFlightControlShortcutsInActionParams(segment), false);
             commands = combatScript.CombatCommands;
             return commands.Count > 0;
         }
@@ -2228,6 +2230,36 @@ public partial class PathExecutor
             commands = [];
             return false;
         }
+    }
+
+    // 只在特殊飞行角色片段中展开 ctrl(x) / space(x)，避免普通战斗策略脚本全局新增方法名。
+    internal static string ExpandSpecialFlightControlShortcutsInActionParams(string actionParams)
+    {
+        if (string.IsNullOrWhiteSpace(actionParams) || !SpecialFlightControlShortcutRegex.IsMatch(actionParams))
+        {
+            return actionParams;
+        }
+
+        var segments = actionParams.Split(';');
+        for (var i = 0; i < segments.Length; i++)
+        {
+            if (!TryGetSpecialFlightAvatarNameFromSegment(segments[i].Trim(), out _))
+            {
+                continue;
+            }
+
+            segments[i] = SpecialFlightControlShortcutRegex.Replace(segments[i], match =>
+            {
+                var key = match.Groups["key"].Value;
+                var seconds = match.Groups["seconds"].Value;
+                var keyCode = string.Equals(key, "ctrl", StringComparison.OrdinalIgnoreCase)
+                    ? "VK_LCONTROL"
+                    : "VK_SPACE";
+                return $"keydown({keyCode}),wait({seconds}),keyup({keyCode})";
+            });
+        }
+
+        return string.Join(';', segments);
     }
 
     // 角色名必须是片段的第一个 token。

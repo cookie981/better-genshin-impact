@@ -67,7 +67,8 @@ public class WaypointForTrack : Waypoint
         {
             if (!string.IsNullOrWhiteSpace(waypoint.ActionParams))
             {
-                CombatScript = CombatScriptParser.ParseContext(waypoint.ActionParams, false);
+                var actionParams = PathExecutor.ExpandSpecialFlightControlShortcutsInActionParams(waypoint.ActionParams);
+                CombatScript = CombatScriptParser.ParseContext(actionParams, false);
             }
         }
         else if (waypoint.Action == ActionEnum.LogOutput.Code)
