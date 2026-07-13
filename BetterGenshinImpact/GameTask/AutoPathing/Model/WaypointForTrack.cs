@@ -34,7 +34,7 @@ public class WaypointForTrack : Waypoint
     public FightExtParams? AutoFight { get; set; }
 
     /// <summary>
-    /// 存在 combat_script 的 action 的话，这个值会存在
+    /// 存在简易策略脚本时，这个值会存在
     /// </summary>
     public CombatScript? CombatScript { get; set; }
 
@@ -63,13 +63,10 @@ public class WaypointForTrack : Waypoint
         MatY = MatP.Y;
         X = MatX;
         Y = MatY;
-        if (waypoint.Action == ActionEnum.CombatScript.Code || waypoint.Action == ActionEnum.ForceTp.Code)
+        if (ShouldParseActionParamsAsCombatScript(waypoint.Action, waypoint.ActionParams))
         {
-            if (!string.IsNullOrWhiteSpace(waypoint.ActionParams))
-            {
-                var actionParams = PathExecutor.ExpandSpecialFlightControlShortcutsInActionParams(waypoint.ActionParams);
-                CombatScript = CombatScriptParser.ParseContext(actionParams, false);
-            }
+            var actionParams = PathExecutor.ExpandSpecialFlightControlShortcutsInActionParams(waypoint.ActionParams!);
+            CombatScript = CombatScriptParser.ParseContext(actionParams, false);
         }
         else if (waypoint.Action == ActionEnum.LogOutput.Code)
         {
@@ -79,5 +76,17 @@ public class WaypointForTrack : Waypoint
             }
         }
         // 非必要不需要在此处新增变量解析，建议把耗时低的解析放到 Handler 中
+    }
+
+    internal static bool ShouldParseActionParamsAsCombatScript(string? action, string? actionParams)
+    {
+        if (string.IsNullOrWhiteSpace(actionParams))
+        {
+            return false;
+        }
+
+        return action == ActionEnum.CombatScript.Code
+               || action == ActionEnum.ForceTp.Code
+               || (action == ActionEnum.Fight.Code && !int.TryParse(actionParams, out _));
     }
 }

@@ -14,19 +14,82 @@ namespace BetterGenshinImpact.GameTask.AutoPathing.Handler;
 
 public class StopFlyingHandler : IActionHandler
 {
+    private const int NormalFlightSpacePollMs = 100;
+    private const int NormalFlightSpaceAppearPollCount = 20;
+    private const int NormalFlightSpaceDisappearPollCount = 10;
+    private const int NormalFlightSpaceMissingConfirmCount = 3;
+    private const int CloseGliderRetryCount = 3;
+
     public async Task RunAsync(CancellationToken ct, WaypointForTrack? waypointForTrack = null, object? config = null)
     {
         // 如果有参数，先自由落体，然后恢复飞行
         if (waypointForTrack != null
             && TryParseStopFlyingWaitTime(waypointForTrack.ActionParams, out var stopFlyingWaitTime))
         {
-            Simulation.SendInput.SimulateAction(GIActions.Jump);
+            if (config is true)
+            {
+                await WaitUntilFreeFallAsync(ct);
+            }
+            else
+            {
+                Simulation.SendInput.SimulateAction(GIActions.Jump);
+            }
+
+            Logger.LogInformation("动作：自由落体 {WaitTime}ms", stopFlyingWaitTime);
             await Delay(stopFlyingWaitTime, ct);
             Simulation.SendInput.SimulateAction(GIActions.Jump);
             await Delay(300, ct);
         }
 
         await RunStopFlyingAttackAsync(ct);
+    }
+
+    private static async Task WaitUntilFreeFallAsync(CancellationToken ct)
+    {
+        var hasNormalFlightSpaceKey = false;
+        for (var i = 0; i < NormalFlightSpaceAppearPollCount; i++)
+        {
+            using var screen = CaptureToRectArea();
+            if (IsNormalFlightBySpaceKey(screen))
+            {
+                hasNormalFlightSpaceKey = true;
+                break;
+            }
+
+            await Delay(NormalFlightSpacePollMs, ct);
+        }
+
+        if (!hasNormalFlightSpaceKey)
+        {
+            Logger.LogInformation("动作：未检测到普通飞行Space图标，按当前状态开始自由落体计时");
+            return;
+        }
+
+        for (var retry = 1; retry <= CloseGliderRetryCount; retry++)
+        {
+            Simulation.SendInput.SimulateAction(GIActions.Jump);
+            var missingCount = 0;
+            for (var i = 0; i < NormalFlightSpaceDisappearPollCount; i++)
+            {
+                await Delay(NormalFlightSpacePollMs, ct);
+                using var screen = CaptureToRectArea();
+                if (IsNormalFlightBySpaceKey(screen))
+                {
+                    missingCount = 0;
+                    continue;
+                }
+
+                if (++missingCount >= NormalFlightSpaceMissingConfirmCount)
+                {
+                    Logger.LogInformation("动作：普通飞行Space图标已消失，开始自由落体");
+                    return;
+                }
+            }
+
+            Logger.LogDebug("动作：第{Retry}次收起翅膀后Space图标仍存在，重试", retry);
+        }
+
+        Logger.LogWarning("动作：连续{RetryCount}次收起翅膀后Space图标仍存在，继续执行自由落体", CloseGliderRetryCount);
     }
 
     // 普通飞行的下落攻击流程也会被 PathExecutor 的特殊飞行兜底分支复用。

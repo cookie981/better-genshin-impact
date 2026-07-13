@@ -74,12 +74,15 @@ public partial class PathExecutor
 
     // 特殊飞行切回普通飞行/普通移动点时，提前退出特殊飞行的距离阈值。
     // 这类点不是显式 drop，但继续保持特殊飞行容易越过普通路线目标。
-    private const double SpecialFlightNormalFlyTransitionDistance = 12;
+    private const double SpecialFlightNormalFlyTransitionDistance = 20;
+    private const double SpecialFlightZeroWaitToNormalFlyMinTransitionDistance = 6;
 
     // 经过 via 点时，提前判定通过的距离阈值。
     // via 点一般不需要精准落点，只需要保留飞行状态并继续追下一个特殊目标。
     private const double SpecialFlightFastFlyViaArrivalDistance = 18;
     private const double SpecialFlightSlowFlyViaArrivalDistance = 12;
+    private const double SpecialFlightFastFlyZeroWaitViaArrivalDistance = 35;
+    private const double SpecialFlightSlowFlyZeroWaitViaArrivalDistance = 18;
 
     // 特殊飞行消失后，如果离当前目标过近就不再接续，避免刚起飞又立刻落点造成抖动。
     private const double SpecialFlightLostMinDistance = 6;
@@ -91,10 +94,18 @@ public partial class PathExecutor
     // 接续前如果已经切入普通自由落体/普通飞行状态，等待角色落地或 UI 状态稳定的时间。
     private const int SpecialFlightContinuationFreeFallWaitMs = 2000;
 
+    // 下落攻击期间可能短暂出现普通飞行 Space 图标；未出现时以重新出现 E 图标作为直接落地判定。
+    private const int SpecialFlightDropAttackDetectDelayMs = 500;
+    private const int SpecialFlightDropAttackFinishWaitMs = 5000;
+    private const int SpecialFlightDropAttackSpacePollMs = 100;
+    private const int SpecialFlightDropAttackSpaceMissingConfirmCount = 3;
+    private const int SpecialFlightDropAttackSkillIconConfirmCount = 2;
+    private const int SpecialFlightExplicitStartSkillCdPollMs = 200;
+
     // 特殊飞行落地后，少数情况下人物会卡在原地；先跳过自由落体缓冲，再在短窗口内检测并跳跃解卡。
     private const int SpecialFlightLandingStuckArmDelayMs = 2000;
     private const int SpecialFlightLandingStuckWatchMs = 3000;
-    private const int SpecialFlightLandingStuckStillMs = 400;
+    private const int SpecialFlightLandingStuckStillMs = 1000;
     private const int SpecialFlightLandingStuckJumpCooldownMs = 1800;
     private const double SpecialFlightLandingStuckMoveDistance = 0.3;
     private const double SpecialFlightLandingStuckSuppressDistance = 0.8;
@@ -113,6 +124,9 @@ public partial class PathExecutor
     // 起飞成功后跳过中间普通点，直到目标 via/drop/落点。
     // 该字段只影响 PathExecutor 主循环“是否执行当前 waypoint”，不改变路线本身。
     private Waypoint? _specialFlightSkipUntilWaypoint = null;
+
+    // 特殊飞行切换到普通飞行后，只有这个 stop_flying 点需要确认 Space 图标消失再开始自由落体计时。
+    private Waypoint? _specialFlightNormalFlyStopFlyingWaypoint = null;
 
     // 当前正在执行的特殊飞行动作，用于判断到点、监控和兜底逻辑。
     // None 表示没有活跃的特殊飞行段，即使后续 waypoint 含特殊脚本也尚未起飞。
@@ -507,6 +521,7 @@ public partial class PathExecutor
                     return SpecialFlightExecutionResult.Executed;
                 }
 
+                await WaitForExplicitSpecialFlightSkillReadyAsync(avatarName);
                 if (await TryStartSpecialFlightAsync(SpecialFlightAction.FastFly, avatarName))
                 {
                     _specialFlightSkipUntilWaypoint = nextSpecialFlightTargetWaypoint ?? pairedDropWaypoint;
@@ -528,6 +543,7 @@ public partial class PathExecutor
                     return SpecialFlightExecutionResult.Executed;
                 }
 
+                await WaitForExplicitSpecialFlightSkillReadyAsync(avatarName);
                 if (await TryStartSpecialFlightAsync(SpecialFlightAction.SlowFly, avatarName))
                 {
                     _specialFlightSkipUntilWaypoint = nextSpecialFlightTargetWaypoint ?? pairedDropWaypoint;
@@ -555,25 +571,29 @@ public partial class PathExecutor
                     ReleaseSpecialFlightSprintMouse();
                     Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
                 }
-                else if (TryGetSpecialFlightViaStayDelayMs(waypoint.ActionParams, out var viaControlDelayMs, out _)
-                         && viaControlDelayMs == 0
-                         && HasSpecialFlightVerticalControlCommands(waypoint.ActionParams))
+                else if (TryGetSpecialFlightViaStayDelayMs(waypoint.ActionParams, out var viaStayDelayMs, out var dashAfterStay))
                 {
-                    StartSpecialFlightControlCommands(waypoint.ActionParams, avatarName);
-                }
-                else if (TryGetSpecialFlightViaStayDelayMs(waypoint.ActionParams, out var viaStayDelayMs, out var dashAfterStay)
-                         && viaStayDelayMs > 0)
-                {
-                    Logger.LogInformation("{AvatarName}途径点停留{DelayMs}ms", avatarName, viaStayDelayMs);
-                    Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
-                    ReleaseSpecialFlightSprintMouse();
-                    await Delay(viaStayDelayMs, ct);
+                    if (viaStayDelayMs > 0)
+                    {
+                        Logger.LogInformation("{AvatarName}途径点停留{DelayMs}ms", avatarName, viaStayDelayMs);
+                        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+                        ReleaseSpecialFlightSprintMouse();
+                        await Delay(viaStayDelayMs, ct);
+                    }
+
                     if (dashAfterStay && IsSpecialFlightFlyingNow())
                     {
-                        Logger.LogInformation("{AvatarName}途径点停留结束，恢复快飞", avatarName);
+                        Logger.LogInformation(viaStayDelayMs > 0
+                            ? "{AvatarName}途径点停留结束，恢复快飞"
+                            : "{AvatarName}途径点恢复快飞", avatarName);
                         EnsureMoveForwardDown();
                         Simulation.SendInput.Mouse.RightButtonDown();
                         _specialFlightSprintMouseDown = true;
+                    }
+
+                    if (viaStayDelayMs == 0 && HasSpecialFlightVerticalControlCommands(waypoint.ActionParams))
+                    {
+                        StartSpecialFlightControlCommands(waypoint.ActionParams, avatarName);
                     }
                 }
 
@@ -652,15 +672,18 @@ public partial class PathExecutor
 
     private async Task CancelSpecialFlightAtDropAsync(WaypointForTrack waypoint)
     {
-        StopSpecialFlightMonitor();
+        var avatarName = GetSpecialFlightLogAvatarName(waypoint);
+        StopSpecialFlightMonitor(false);
         ReleaseSpecialFlightSprintMouse();
         Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
         await TapSpecialFlightElementalSkillAsync();
-        if (TryGetCurrentSpecialFlightDropNormalAttackDelayMs(waypoint, out var dropDelayMs))
+        if (!await RunSpecialFlightAttackAfterFinishedIfNeededAsync(avatarName)
+            && TryGetCurrentSpecialFlightDropNormalAttackDelayMs(waypoint, out var dropDelayMs))
         {
-            await RunSpecialFlightDropAttackAsync(GetSpecialFlightLogAvatarName(waypoint), dropDelayMs);
+            await RunSpecialFlightDropAttackAsync(avatarName, dropDelayMs);
         }
 
+        StopSpecialFlightMonitor();
         await RunDeferredSpecialFlightCombatScriptAsync();
         StartSpecialFlightLandingStuckWatch();
     }
@@ -703,39 +726,45 @@ public partial class PathExecutor
 
     private async Task WaitForSpecialFlightDropAttackFinishedAsync(string avatarName)
     {
-        await Delay(300, ct);
+        await Delay(SpecialFlightDropAttackDetectDelayMs, ct);
         var start = DateTime.UtcNow;
-        var hasSpaceKey = false;
-        while ((DateTime.UtcNow - start).TotalMilliseconds < 1000)
+        var hasNormalFlightSpaceKey = false;
+        var missingSpaceKeyCount = 0;
+        var skillIconCount = 0;
+        while ((DateTime.UtcNow - start).TotalMilliseconds < SpecialFlightDropAttackFinishWaitMs)
         {
             using var screen = CaptureToRectArea();
-            if (IsAnyFlightSpaceKey(screen))
+            if (StopFlyingHandler.IsNormalFlightBySpaceKey(screen))
             {
-                hasSpaceKey = true;
-                break;
+                hasNormalFlightSpaceKey = true;
+                missingSpaceKeyCount = 0;
+                skillIconCount = 0;
+            }
+            else if (hasNormalFlightSpaceKey)
+            {
+                if (++missingSpaceKeyCount >= SpecialFlightDropAttackSpaceMissingConfirmCount)
+                {
+                    Logger.LogDebug("{AvatarName}下落攻击普通飞行Space图标已消失，继续后续指令", avatarName);
+                    return;
+                }
+            }
+            else if (Avatar.HasElementalSkillKeyIcon(screen))
+            {
+                if (++skillIconCount >= SpecialFlightDropAttackSkillIconConfirmCount)
+                {
+                    Logger.LogDebug("{AvatarName}下落攻击未出现普通飞行Space图标，检测到E图标，继续后续指令", avatarName);
+                    return;
+                }
+            }
+            else
+            {
+                skillIconCount = 0;
             }
 
-            await Delay(100, ct);
+            await Delay(SpecialFlightDropAttackSpacePollMs, ct);
         }
 
-        if (!hasSpaceKey)
-        {
-            return;
-        }
-
-        for (var i = 0; i < 50; i++)
-        {
-            using var screen = CaptureToRectArea();
-            if (IsAnyFlightSpaceKey(screen))
-            {
-                await Delay(300, ct);
-                continue;
-            }
-
-            return;
-        }
-
-        Logger.LogWarning("{AvatarName}落下攻击等待落地超时，继续后续指令", avatarName);
+        Logger.LogWarning("{AvatarName}下落攻击等待完成超时，继续后续指令", avatarName);
     }
 
     private static bool IsAnyFlightSpaceKey(ImageRegion screen)
@@ -1112,6 +1141,7 @@ public partial class PathExecutor
             // 普通飞行点仍由原路线接管；如距离后续特殊点还远，同时登记一次接续飞行。
             PreparePendingSpecialFlightContinuation(waypoint);
             Logger.LogInformation("{AvatarName}飞行状态消失，未到飞行节点，切回普通飞行", GetSpecialFlightLogAvatarName(waypoint));
+            MarkSpecialFlightNormalFlyStopFlyingWaypoint(waypoint);
             StopSpecialFlightMonitor();
             ReleaseSpecialFlightSprintMouse();
             if (!Simulation.IsKeyDown(GIActions.MoveForward.ToActionKey().ToVK()))
@@ -1530,6 +1560,13 @@ public partial class PathExecutor
             return _specialFlightSkipUntilWaypoint;
         }
 
+        if (!continueAfterCurrentWaypoint
+            && action == SpecialFlightAction.None
+            && !HasSpecialFlightAction(waypoint))
+        {
+            return waypoint;
+        }
+
         return FindSpecialFlightNextTargetWaypoint(waypoint, _specialFlightAction, false);
     }
 
@@ -1589,6 +1626,15 @@ public partial class PathExecutor
     // 普通飞行/普通移动点：如果还处于特殊飞行，提前切回普通状态，保证后续路线能按普通移动接上。
     private async Task<bool> TryDropSpecialFlightBeforeWaypointAsync(WaypointForTrack waypoint, double distance, ImageRegion? screen = null)
     {
+        if (TryGetShortNormalFlyLandingAfterZeroWaitVia(waypoint, out var normalFlyLandingWaypoint, out var transitionDistance)
+            && normalFlyLandingWaypoint is not null
+            && distance <= transitionDistance
+            && IsSpecialFlightFlyingNow(screen))
+        {
+            await TransitionSpecialFlightToNormalFlyAsync(normalFlyLandingWaypoint);
+            return true;
+        }
+
         if (distance > GetSpecialFlightDropArrivalBufferDistance(waypoint))
         {
             return false;
@@ -1614,16 +1660,7 @@ public partial class PathExecutor
                 && waypoint.MoveMode == MoveModeEnum.Fly.Code
                 && IsSpecialFlightFlyingNow(screen))
             {
-                Logger.LogInformation("{AvatarName}飞行接近普通飞行点，提前取消特殊飞行", GetSpecialFlightLogAvatarName(waypoint));
-                StopSpecialFlightMonitor();
-                ReleaseSpecialFlightSprintMouse();
-                if (!Simulation.IsKeyDown(GIActions.MoveForward.ToActionKey().ToVK()))
-                {
-                    Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
-                }
-
-                await TapSpecialFlightElementalSkillAsync();
-                StartSpecialFlightLandingStuckWatch();
+                await TransitionSpecialFlightToNormalFlyAsync(waypoint);
                 return true;
             }
 
@@ -1646,6 +1683,30 @@ public partial class PathExecutor
         await RunDeferredSpecialFlightCombatScriptAsync();
         StartSpecialFlightLandingStuckWatch();
         return true;
+    }
+
+    private async Task TransitionSpecialFlightToNormalFlyAsync(Waypoint waypoint)
+    {
+        Logger.LogInformation("{AvatarName}飞行接近普通飞行点，提前取消特殊飞行", GetSpecialFlightLogAvatarName(waypoint));
+        MarkSpecialFlightNormalFlyStopFlyingWaypoint(waypoint);
+        StopSpecialFlightMonitor();
+        ReleaseSpecialFlightSprintMouse();
+        if (!Simulation.IsKeyDown(GIActions.MoveForward.ToActionKey().ToVK()))
+        {
+            Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
+        }
+
+        await TapSpecialFlightElementalSkillAsync();
+        StartSpecialFlightLandingStuckWatch();
+    }
+
+    private void MarkSpecialFlightNormalFlyStopFlyingWaypoint(Waypoint waypoint)
+    {
+        if (waypoint.Action == ActionEnum.StopFlying.Code
+            && StopFlyingHandler.TryParseStopFlyingWaitTime(waypoint.ActionParams, out _))
+        {
+            _specialFlightNormalFlyStopFlyingWaypoint = waypoint;
+        }
     }
 
     // 活跃特殊飞行段接近 drop 点时使用的提前到达距离。
@@ -1733,6 +1794,73 @@ public partial class PathExecutor
 
         return false;
     }
+
+    // 仅显式起飞点原地等待 E 就绪；接续起飞仍由普通移动中的非阻塞 CD 逻辑处理。
+    private async Task WaitForExplicitSpecialFlightSkillReadyAsync(string avatarName)
+    {
+        ReleaseSpecialFlightSprintMouse();
+        Simulation.SendInput.SimulateAction(GIActions.SprintMouse, KeyType.KeyUp);
+        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyUp);
+
+        var avatar = _combatScenes?.SelectAvatar(avatarName);
+        if (avatar is null)
+        {
+            return;
+        }
+
+        var waitingLogged = false;
+        while (true)
+        {
+            using var screen = CaptureToRectArea();
+            var isSkillInCd = await AutoFightSkill.AvatarSkillAsync(
+                Logger,
+                avatar,
+                skills: false,
+                retryCount: 1,
+                ct: ct,
+                image: screen,
+                needLog: false,
+                isResetCd: false);
+            if (!isSkillInCd)
+            {
+                if (waitingLogged)
+                {
+                    Logger.LogInformation("{AvatarName}的E技能CD已完成，执行特殊起飞", avatarName);
+                }
+
+                return;
+            }
+
+            var remainingCd = avatar.ReadSkillCdSecondsByOcr(screen);
+            var maxSkillCd = Math.Max(avatar.CombatAvatar.SkillHoldCd, avatar.CombatAvatar.SkillCd);
+            if (remainingCd > maxSkillCd)
+            {
+                remainingCd = 0;
+            }
+
+            if (!waitingLogged)
+            {
+                if (remainingCd > 0)
+                {
+                    Logger.LogInformation("{AvatarName}的E技能CD还有{Seconds}秒，特殊起飞点原地等待",
+                        avatarName,
+                        Math.Round(remainingCd, 2));
+                }
+                else
+                {
+                    Logger.LogInformation("{AvatarName}的E技能仍在CD，特殊起飞点原地等待", avatarName);
+                }
+
+                waitingLogged = true;
+            }
+
+            var waitMs = remainingCd > 0
+                ? (int)Math.Ceiling((remainingCd + 0.2) * 1000)
+                : SpecialFlightExplicitStartSkillCdPollMs;
+            await Delay(waitMs, ct);
+        }
+    }
+
     private async Task TapSpecialFlightElementalSkillAsync()
     {
         Simulation.SendInput.SimulateAction(GIActions.ElementalSkill, KeyType.KeyDown);
@@ -1744,8 +1872,8 @@ public partial class PathExecutor
     private async Task StartSpecialFlightFastFlyAsync()
     {
         ReleaseSpecialFlightSprintMouse();
-        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
         Simulation.SendInput.SimulateAction(GIActions.ElementalSkill);
+        Simulation.SendInput.SimulateAction(GIActions.MoveForward, KeyType.KeyDown);
         await Delay(500, ct);
         Simulation.SendInput.Mouse.RightButtonDown();
         _specialFlightSprintMouseDown = true;
@@ -1873,6 +2001,66 @@ public partial class PathExecutor
                && !ReferenceEquals(waypoint, _specialFlightDropFallbackNormalAttackWaypoint);
     }
 
+    // 起飞需要等待状态图标出现，距离很近的第一个 wait(0) 可能在进入点位处理前已经飞过。
+    // 保留起飞前朝向该点的行为，但命中时直接推进到后一个目标，避免回头修正造成抖动。
+    private bool TryPassNearbyZeroWaitViaAfterSpecialFlightStart(WaypointForTrack waypoint)
+    {
+        if (_specialFlightAction is not (SpecialFlightAction.FastFly or SpecialFlightAction.SlowFly)
+            || !_specialFlightMonitorEnabled
+            || string.IsNullOrEmpty(_specialFlightAvatarName)
+            || !TryGetSpecialFlightActionForAvatar(waypoint, _specialFlightAvatarName, out var action, out var actionParams)
+            || action != SpecialFlightAction.Via
+            || !TryGetSpecialFlightViaStayDelayMs(actionParams, out var delayMs, out _)
+            || delayMs != 0
+            || HasSpecialFlightVerticalControlCommands(actionParams)
+            || !IsSpecialFlightFlyingNow())
+        {
+            return false;
+        }
+
+        if (TryGetShortNormalFlyLandingAfterZeroWaitVia(waypoint, out _, out _))
+        {
+            return false;
+        }
+
+        var currentIndex = CurWaypoint.Item1;
+        WaypointForTrack? startWaypoint = null;
+        for (var i = currentIndex - 1; i >= 0; i--)
+        {
+            var candidate = CurWaypoints.Item2[i];
+            if (!TryGetSpecialFlightActionForAvatar(candidate, _specialFlightAvatarName, out var candidateAction, out _))
+            {
+                continue;
+            }
+
+            if (IsSpecialFlightStartAction(candidateAction))
+            {
+                startWaypoint = candidate;
+            }
+
+            break;
+        }
+
+        if (startWaypoint is null)
+        {
+            return false;
+        }
+
+        var distanceFromStart = Navigation.GetDistance(
+            waypoint,
+            new Point2f((float)startWaypoint.X, (float)startWaypoint.Y));
+        var passDistance = _specialFlightAction == SpecialFlightAction.FastFly
+            ? SpecialFlightFastFlyZeroWaitViaArrivalDistance
+            : SpecialFlightSlowFlyZeroWaitViaArrivalDistance;
+        if (distanceFromStart > passDistance)
+        {
+            return false;
+        }
+
+        _specialFlightSkipUntilWaypoint = FindSpecialFlightNextTargetWaypoint(waypoint, SpecialFlightAction.Via);
+        return true;
+    }
+
     private bool ShouldKeepMoveForwardForSpecialFlightSlowVia(Waypoint? waypoint)
     {
         return waypoint is not null
@@ -1891,8 +2079,68 @@ public partial class PathExecutor
                && IsCurrentSpecialFlightAvatarWaypoint(waypoint);
     }
 
-    private double GetSpecialFlightViaArrivalDistance()
+    private bool TryGetShortNormalFlyLandingAfterZeroWaitVia(
+        Waypoint waypoint,
+        out WaypointForTrack? landingWaypoint,
+        out double transitionDistance)
     {
+        landingWaypoint = null;
+        transitionDistance = 0;
+        if (string.IsNullOrEmpty(_specialFlightAvatarName)
+            || !TryGetSpecialFlightActionForAvatar(waypoint, _specialFlightAvatarName, out var action, out var actionParams)
+            || action != SpecialFlightAction.Via
+            || !TryGetSpecialFlightViaStayDelayMs(actionParams, out var delayMs, out _)
+            || delayMs != 0)
+        {
+            return false;
+        }
+
+        var nextIndex = CurWaypoint.Item1 + 1;
+        if (nextIndex < 0 || nextIndex >= CurWaypoints.Item2.Count)
+        {
+            return false;
+        }
+
+        var candidate = CurWaypoints.Item2[nextIndex];
+        if (candidate.MoveMode != MoveModeEnum.Fly.Code)
+        {
+            return false;
+        }
+
+        var distanceToLanding = Navigation.GetDistance(
+            candidate,
+            new Point2f((float)waypoint.X, (float)waypoint.Y));
+        if (distanceToLanding >= SpecialFlightNormalFlyTransitionDistance)
+        {
+            return false;
+        }
+
+        landingWaypoint = candidate;
+        transitionDistance = Math.Max(
+            SpecialFlightZeroWaitToNormalFlyMinTransitionDistance,
+            SpecialFlightNormalFlyTransitionDistance - distanceToLanding);
+        return true;
+    }
+
+    private double GetSpecialFlightViaArrivalDistance(Waypoint waypoint)
+    {
+        var isZeroWaitVia = !string.IsNullOrEmpty(_specialFlightAvatarName)
+                            && TryGetSpecialFlightActionForAvatar(waypoint, _specialFlightAvatarName, out var action, out var actionParams)
+                            && action == SpecialFlightAction.Via
+                            && TryGetSpecialFlightViaStayDelayMs(actionParams, out var delayMs, out _)
+                            && delayMs == 0;
+        if (isZeroWaitVia)
+        {
+            if (TryGetShortNormalFlyLandingAfterZeroWaitVia(waypoint, out _, out var transitionDistance))
+            {
+                return transitionDistance;
+            }
+
+            return _specialFlightAction == SpecialFlightAction.FastFly
+                ? SpecialFlightFastFlyZeroWaitViaArrivalDistance
+                : SpecialFlightSlowFlyZeroWaitViaArrivalDistance;
+        }
+
         return _specialFlightAction == SpecialFlightAction.FastFly
             ? SpecialFlightFastFlyViaArrivalDistance
             : SpecialFlightSlowFlyViaArrivalDistance;
@@ -2044,7 +2292,8 @@ public partial class PathExecutor
     {
         return waypoint.Action == ActionEnum.CombatScript.Code
                || waypoint.Action == ActionEnum.StopFlying.Code
-               || waypoint.Action == ActionEnum.ForceTp.Code;
+               || waypoint.Action == ActionEnum.ForceTp.Code
+               || waypoint.Action == ActionEnum.Fight.Code;
     }
 
     private static string GetSpecialFlightActionName(SpecialFlightAction action)

@@ -514,6 +514,7 @@ public partial class PathExecutor
                     var last2Waypoints = false;
                     _specialFlightSkipUntilWaypoint = null;
                     _specialFlightAvatarName = null;
+                    _specialFlightNormalFlyStopFlyingWaypoint = null;
                     _specialFlightDropFallbackNormalAttackWaypoint = null;
                     _specialFlightDropHandledWaypoint = null;
                     _specialFlightDropFallbackNormalAttackDelayMs = 0;
@@ -574,6 +575,11 @@ public partial class PathExecutor
                             }
                             else
                             {
+                                if (TryPassNearbyZeroWaitViaAfterSpecialFlightStart(waypoint))
+                                {
+                                    continue;
+                                }
+
                                 _specialFlightSkipUntilWaypoint = null;
                             }
                         }
@@ -847,7 +853,11 @@ public partial class PathExecutor
                                 }
                             }
 
-                            await FaceToNextWaypointBeforeTeleportAction(waypoint, nextWaypoint);
+                            var faceToNextWaypointAfterAction = ShouldFaceToNextWaypointAfterTeleportAction(waypoint);
+                            if (!faceToNextWaypointAfterAction)
+                            {
+                                await FaceToNextWaypointForTeleportAction(waypoint, nextWaypoint, false);
+                            }
 
                             if (waypoint.Action == ActionEnum.CombatScript.Code)
                             {
@@ -860,6 +870,13 @@ public partial class PathExecutor
                                 AutoFightTask.FightEndFlag = true;
                                 AutoFightTask.FightWaypoint = null;
                                 await RunForceTeleportCombatScriptAsync(waypoint, nextWaypoint);
+                            }
+
+                            if (faceToNextWaypointAfterAction
+                                && !(_specialFlightMonitorEnabled
+                                     && _specialFlightAction is SpecialFlightAction.FastFly or SpecialFlightAction.SlowFly))
+                            {
+                                await FaceToNextWaypointForTeleportAction(waypoint, nextWaypoint, true);
                             }
                         }
                         else
@@ -954,6 +971,7 @@ public partial class PathExecutor
                                 {
                                     AutoFightTask.FightWaypoint = waypoint;
                                     PathingConditionConfig.CombatScenesGoBackUp = _combatScenes;//把地图追踪的战斗CD等同步给战斗节点
+                                    await RunFightCombatScriptBeforeFightAsync(waypoint, nextWaypoint);
                                 }
                                 else
                                 {
@@ -2563,7 +2581,21 @@ public partial class PathExecutor
         }
     }
 
-    private async Task FaceToNextWaypointBeforeTeleportAction(WaypointForTrack waypoint, Waypoint? nextWaypoint)
+    private static bool ShouldFaceToNextWaypointAfterTeleportAction(WaypointForTrack waypoint)
+    {
+        var firstCommand = waypoint.CombatScript?.CombatCommands.FirstOrDefault();
+        if (firstCommand is null)
+        {
+            return false;
+        }
+
+        return firstCommand.Method == Method.W
+               || firstCommand.Method == Method.A
+               || firstCommand.Method == Method.S
+               || firstCommand.Method == Method.D;
+    }
+
+    private async Task FaceToNextWaypointForTeleportAction(WaypointForTrack waypoint, Waypoint? nextWaypoint, bool afterAction)
     {
         if (nextWaypoint is null
             || nextWaypoint.Type == WaypointType.Teleport.Code
@@ -2585,12 +2617,16 @@ public partial class PathExecutor
         var (effectivePosition, skip) = ZeroCoordGuard.ResolveOrientationPosition(position, prePosition, guardEnabled);
         if (skip)
         {
-            Logger.LogInformation("[零坐标防呆] 本帧坐标(0,0)且无有效上一帧，跳过传送点策略执行前朝向更新");
+            Logger.LogInformation("[零坐标防呆] 本帧坐标(0,0)且无有效上一帧，跳过传送点策略执行{Timing}朝向更新",
+                afterAction ? "后" : "前");
             return;
         }
 
         var targetOrientation = Navigation.GetTargetOrientation(nextWaypoint, effectivePosition);
-        Logger.LogDebug("传送点策略执行前，提前朝向下一个点({X:F1},{Y:F1})", nextWaypoint.X, nextWaypoint.Y);
+        Logger.LogDebug("传送点策略执行{Timing}，朝向下一个点({X:F1},{Y:F1})",
+            afterAction ? "后" : "前",
+            nextWaypoint.X,
+            nextWaypoint.Y);
         await WaitUntilRotatedTo(targetOrientation, 2);
     }
 
@@ -3547,7 +3583,7 @@ public partial class PathExecutor
             }
             else if (waypoint is not null && ShouldPassSpecialFlightViaEarly(waypoint))
             {
-                arriveDistance = Math.Max(arriveDistance, GetSpecialFlightViaArrivalDistance());
+                arriveDistance = Math.Max(arriveDistance, GetSpecialFlightViaArrivalDistance(waypoint));
             }
 
             if (distance < arriveDistance)
@@ -4099,7 +4135,18 @@ public partial class PathExecutor
             && _specialFlightAction == SpecialFlightAction.None
             && !ShouldRunSpecialFlightForStopFlying(waypoint))
         {
-            await ActionFactory.GetBeforeHandler(ActionEnum.StopFlying.Code).RunAsync(ct, waypoint);
+            var confirmFreeFall = ReferenceEquals(_specialFlightNormalFlyStopFlyingWaypoint, waypoint);
+            try
+            {
+                await ActionFactory.GetBeforeHandler(ActionEnum.StopFlying.Code).RunAsync(ct, waypoint, confirmFreeFall);
+            }
+            finally
+            {
+                if (confirmFreeFall)
+                {
+                    _specialFlightNormalFlyStopFlyingWaypoint = null;
+                }
+            }
         }
     }
 
@@ -4120,6 +4167,33 @@ public partial class PathExecutor
         else if (waypoint.Action == ActionEnum.LogOutput.Code)
         {
             Logger.LogInformation(waypoint.LogInfo);
+        }
+    }
+
+    // fight 点的 action_params 是战前简易策略，先按策略顺序执行，再启动自动战斗。
+    private async Task RunFightCombatScriptBeforeFightAsync(WaypointForTrack waypoint, Waypoint? nextWaypoint)
+    {
+        if (waypoint.Action != ActionEnum.Fight.Code
+            || waypoint.CombatScript is null
+            || string.IsNullOrWhiteSpace(waypoint.ActionParams))
+        {
+            return;
+        }
+
+        if (HasSpecialFlightAction(waypoint))
+        {
+            var result = await ExecuteSpecialFlightCombatScriptInOrderAsync(waypoint, nextWaypoint);
+            if (result == SpecialFlightExecutionResult.Executed)
+            {
+                await Delay(PartyConfig.CombatScriptEndDelayMs > 0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
+            }
+
+            return;
+        }
+
+        if (await RunCombatScriptFragmentAsync(waypoint, waypoint.ActionParams))
+        {
+            await Delay(PartyConfig.CombatScriptEndDelayMs > 0 ? PartyConfig.CombatScriptEndDelayMs : 1, ct);
         }
     }
 

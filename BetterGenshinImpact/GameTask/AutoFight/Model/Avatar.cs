@@ -1300,7 +1300,7 @@ public class Avatar
         return 0;
     }
 
-    private static bool HasElementalSkillKeyIcon(ImageRegion imageRegion)
+    internal static bool HasElementalSkillKeyIcon(ImageRegion imageRegion)
     {
         var scale = TaskContext.Instance().SystemInfo.AssetScale;
         var x = Math.Max(0, imageRegion.Width - (int)(280 * scale));
