@@ -746,15 +746,16 @@ public class AutoFightTask : ISoloTask
         var rewardTimeoutEndFlag = 0;
         Task? rewardTimeoutEndTask = null;
         string lastFightName = "";
-        var rewardTimeoutEndEnabled = MoraRewardFightPointConfig.IsEnabledFor(
-            FightWaypoint,
-            out var rewardFightPointName,
-            out var rewardEndDetectionType);
-        if (rewardTimeoutEndEnabled)
+        var rewardEndDetection = _taskParam.RewardEndDetection;
+        if (rewardEndDetection is not null)
         {
-            Logger.LogInformation("当前战斗点命中奖励结束检测点位 {PointName}，启用{RewardType}识别",
-                rewardFightPointName,
-                GetRewardEndDetectionTypeName(rewardEndDetectionType));
+            var valueDescription = rewardEndDetection.Type == RewardEndDetectionType.Mora &&
+                                   rewardEndDetection.MoraValues is not null
+                ? $"（{string.Join("/", rewardEndDetection.MoraValues.Order())}）"
+                : "";
+            Logger.LogInformation("当前地图追踪战斗点启用{RewardType}{RewardValues}识别结束战斗",
+                GetRewardEndDetectionTypeName(rewardEndDetection.Type),
+                valueDescription);
         }
 
         //统计切换人打架次数
@@ -913,13 +914,13 @@ public class AutoFightTask : ISoloTask
             _totolyEndCount = 0;
             _2ndEndFlag = false;
             LastEnemySeenAt = DateTime.UtcNow;
-            if (rewardTimeoutEndEnabled)
+            if (rewardEndDetection is not null)
             {
-                rewardTimeoutEndTask = StartRewardTimeoutEndLoop(cts2.Token, rewardEndDetectionType, rewardValue =>
+                rewardTimeoutEndTask = StartRewardTimeoutEndLoop(cts2.Token, rewardEndDetection, rewardValue =>
                 {
                     Interlocked.Exchange(ref rewardTimeoutEndFlag, 1);
                     TaskControl.Logger.LogInformation("识别到{RewardType} x {RewardValue}，按超时逻辑结束战斗",
-                        GetRewardEndDetectionTypeName(rewardEndDetectionType),
+                        GetRewardEndDetectionTypeName(rewardEndDetection.Type),
                         rewardValue);
                     FightEndTotoly = true;
                 });
@@ -2439,7 +2440,7 @@ public class AutoFightTask : ISoloTask
         return rewardType == RewardEndDetectionType.Experience ? "经验值" : "摩拉";
     }
 
-    private Task StartRewardTimeoutEndLoop(CancellationToken token, RewardEndDetectionType rewardType, Action<int> onFound)
+    private Task StartRewardTimeoutEndLoop(CancellationToken token, RewardEndDetectionConfig config, Action<int> onFound)
     {
         return Task.Run(async () =>
         {
@@ -2447,7 +2448,7 @@ public class AutoFightTask : ISoloTask
             {
                 try
                 {
-                    if (CheckRewardForTimeoutEnd(rewardType, out var rewardValue))
+                    if (CheckRewardForTimeoutEnd(config, out var rewardValue))
                     {
                         onFound(rewardValue);
                         return;
@@ -2472,18 +2473,18 @@ public class AutoFightTask : ISoloTask
         }, token);
     }
     
-    private bool CheckRewardForTimeoutEnd(RewardEndDetectionType rewardType, out int rewardValue)
+    private bool CheckRewardForTimeoutEnd(RewardEndDetectionConfig config, out int rewardValue)
     {
         rewardValue = 0;
 
-        return rewardType switch
+        return config.Type switch
         {
             RewardEndDetectionType.Experience => CheckExperienceRewardByTemplate(out rewardValue),
-            _ => CheckMoraRewardByTemplate(out rewardValue)
+            _ => CheckMoraRewardByTemplate(config, out rewardValue)
         };
     }
     
-    private bool CheckMoraRewardByTemplate(out int mora)
+    private bool CheckMoraRewardByTemplate(RewardEndDetectionConfig config, out int mora)
     {
         mora = 0;
         
@@ -2492,13 +2493,20 @@ public class AutoFightTask : ISoloTask
             using var ra = CaptureToRectArea();
             foreach (var moraRewardRa in AutoFightAssets.Instance.MoraRewardRas)
             {
+                if (!int.TryParse(moraRewardRa.Name?.Replace("mora_", ""), out var templateMora) ||
+                    !config.IsMoraValueEnabled(templateMora))
+                {
+                    continue;
+                }
+
                 var found = ra.Find(moraRewardRa);
                 if (!found.IsExist())
                 {
                     continue;
                 }
                 
-                return int.TryParse(moraRewardRa.Name?.Replace("mora_", ""), out mora);
+                mora = templateMora;
+                return true;
             }
         }
         catch (Exception ex)

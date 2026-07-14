@@ -223,6 +223,18 @@ internal class AutoFightHandler : IActionHandler
             _logger.LogInformation("地图追踪点位设置战斗超时时间为 {Timeout} 秒", autoFight.Timeout.Value);
             taskParams.Timeout = autoFight.Timeout.Value;
         }
+
+        if (!string.IsNullOrWhiteSpace(autoFight.RewardType))
+        {
+            if (RewardEndDetectionConfig.TryCreate(autoFight.RewardType, autoFight.MoraValues, out var rewardEndDetection))
+            {
+                taskParams.RewardEndDetection = rewardEndDetection;
+            }
+            else
+            {
+                _logger.LogWarning("地图追踪点位的奖励结束检测参数无效：{RewardType}", autoFight.RewardType);
+            }
+        }
     }
 
     private string GetFightStrategy(string strategyName)

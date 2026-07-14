@@ -113,6 +113,8 @@ public class AutoFightParam : BaseTaskParam<AutoFightTask>
     public int BattleThresholdForLoot { get; set; } = -1;
     public int Timeout { get; set; } = 120;
 
+    internal RewardEndDetectionConfig? RewardEndDetection { get; set; }
+
     public bool KazuhaPickupEnabled = true;
     public string ActionSchedulerByCd = "";
 

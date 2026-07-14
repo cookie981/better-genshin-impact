@@ -38,6 +38,8 @@ public class Waypoint
     {
         public string? StrategyName { get; set; }
         public int? Timeout { get; set; }
+        public string? RewardType { get; set; }
+        public List<int>? MoraValues { get; set; }
     }
 
 
