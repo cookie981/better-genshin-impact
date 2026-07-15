@@ -82,6 +82,11 @@ public partial class PathExecutor
         get => _partyConfig ?? PathingPartyConfig.BuildDefault();
         set => _partyConfig = value;
     }
+
+    /// <summary>
+    /// 地图编辑器从大地图启动路线时，先传送首点，再执行队伍初始化。
+    /// </summary>
+    public bool TeleportFirstWaypointBeforeInitialization { get; set; }
     
     public PathExecutor(CancellationToken ct)
     {
@@ -369,6 +374,15 @@ public partial class PathExecutor
         {
             Logger.LogWarning("没有路径点，寻路结束");
             return;
+        }
+
+        var firstWaypointTeleportedBeforeInitialization = false;
+        if (TeleportFirstWaypointBeforeInitialization
+            && task.Positions[0].Type == WaypointType.Teleport.Code)
+        {
+            var firstWaypoint = new WaypointForTrack(task.Positions[0], task.Info.MapName, task.Info.MapMatchMethod);
+            await HandleTeleportWaypoint(firstWaypoint, skipExpeditionRewards: true);
+            firstWaypointTeleportedBeforeInitialization = true;
         }
 
         // 切换队伍
@@ -674,6 +688,9 @@ public partial class PathExecutor
 
                         if (waypoint.Type == WaypointType.Teleport.Code)
                         {
+                            var isFirstWaypointAlreadyTeleported = firstWaypointTeleportedBeforeInitialization
+                                                                   && CurWaypoints.Item1 == 0
+                                                                   && CurWaypoint.Item1 == 0;
                             if (CurWaypoints.Item1 > 0)
                             {
                                 var prevWaypoints = waypointsList[CurWaypoints.Item1 - 1];
@@ -718,7 +735,7 @@ public partial class PathExecutor
                                 .ResolveFastSyncIdForWaypoint(__tpFastSyncId,
                                     PerRouteSwitchHook?.RouteHasSwitch ?? false, __isFirstTeleportForSwitch);
 
-                            if (MultiplayerCoordinator != null)
+                            if (!isFirstWaypointAlreadyTeleported && MultiplayerCoordinator != null)
                             {
                                 try
                                 {
@@ -735,7 +752,7 @@ public partial class PathExecutor
                                     throw new RetryException($"传送失败：{tpEx.Message}");
                                 }
                             }
-                            else
+                            else if (!isFirstWaypointAlreadyTeleported)
                             {
                                 await HandleTeleportWaypoint(waypoint);
                             }
@@ -746,7 +763,8 @@ public partial class PathExecutor
                                 _syncPointReached = true;
                             }
                             
-                            if (_lastWaypoint == null || waypoint.MapName != _lastWaypoint.MapName)
+                            if (!isFirstWaypointAlreadyTeleported
+                                && (_lastWaypoint == null || waypoint.MapName != _lastWaypoint.MapName))
                             {
                                 // Logger.LogInformation("线路切换，强制校验");
                                 await ValidateGameWithTask(task,true);
@@ -2554,14 +2572,17 @@ public partial class PathExecutor
         return changeBigMap;
     }
 
-    private async Task HandleTeleportWaypoint(WaypointForTrack waypoint, WaypointForTrack? lastWaypoint = null, string? fastSyncId = null)
+    private async Task HandleTeleportWaypoint(WaypointForTrack waypoint, WaypointForTrack? lastWaypoint = null, string? fastSyncId = null, bool skipExpeditionRewards = false)
     {
         WorldStateMonitor?.BeginTeleportSuppression();
         try
         {
             var forceTp = waypoint.Action == ActionEnum.ForceTp.Code;
             TpTask tpTask = new TpTask(ct);
-            await TryGetExpeditionRewardsDispatch(tpTask);
+            if (!skipExpeditionRewards)
+            {
+                await TryGetExpeditionRewardsDispatch(tpTask);
+            }
             var (tpX, tpY) = await tpTask.Tp(waypoint.GameX, waypoint.GameY, waypoint.MapName, forceTp, requireLoadingScreen: MultiplayerCoordinator != null, fastSyncId: fastSyncId);
             var (tprX, tprY) = MapManager.GetMap(waypoint.MapName, waypoint.MapMatchMethod)
                 .ConvertGenshinMapCoordinatesToImageCoordinates(new Point2f((float)tpX, (float)tpY));
