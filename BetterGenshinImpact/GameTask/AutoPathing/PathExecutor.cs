@@ -74,6 +74,7 @@ public partial class PathExecutor
     private static readonly object AutoEatInitializationLock = new();
     private static bool _autoEatInitializationCacheEnabled;
     private static bool _autoEatInitializationTokenSet;
+    private static bool _autoEatInitializationResultValid;
     private static CancellationToken _autoEatInitializationToken;
     private static int _autoEatInitializationAutoEatCount = 3;
     
@@ -102,6 +103,7 @@ public partial class PathExecutor
         {
             _autoEatInitializationCacheEnabled = true;
             _autoEatInitializationTokenSet = false;
+            _autoEatInitializationResultValid = false;
             _autoEatInitializationAutoEatCount = 3;
         }
     }
@@ -112,6 +114,7 @@ public partial class PathExecutor
         {
             _autoEatInitializationCacheEnabled = false;
             _autoEatInitializationTokenSet = false;
+            _autoEatInitializationResultValid = false;
             _autoEatInitializationAutoEatCount = 3;
         }
     }
@@ -1638,13 +1641,16 @@ public partial class PathExecutor
 
         lock (AutoEatInitializationLock)
         {
-            if (_autoEatInitializationTokenSet && _autoEatInitializationToken.Equals(ct))
+            if (_autoEatInitializationTokenSet
+                && _autoEatInitializationResultValid
+                && _autoEatInitializationToken.Equals(ct))
             {
                 return false;
             }
 
             _autoEatInitializationToken = ct;
             _autoEatInitializationTokenSet = true;
+            _autoEatInitializationResultValid = false;
             return true;
         }
     }
@@ -1662,6 +1668,7 @@ public partial class PathExecutor
         lock (AutoEatInitializationLock)
         {
             _autoEatInitializationAutoEatCount = PathingConditionConfig.AutoEatCount;
+            _autoEatInitializationResultValid = PathingConditionConfig.AutoEatCount < 3;
         }
     }
 
