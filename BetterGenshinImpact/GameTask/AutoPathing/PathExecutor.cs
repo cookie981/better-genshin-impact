@@ -300,6 +300,8 @@ public partial class PathExecutor
     private Dictionary<int, string?>? _wpIdxToSyncIdCache;
 
     public CombatScenes? _combatScenes;
+    private bool _columbinaJumpOrFlySwitchEnabled;
+    private int _columbinaJumpOrFlyTargetAvatarIndex;
     // private readonly Dictionary<string, string> _actionAvatarIndexMap = new();
 
     private DateTime _elementalSkillLastUseTime = DateTime.MinValue;
@@ -364,6 +366,8 @@ public partial class PathExecutor
         var previousInstance = CurrentActiveInstance;
         CurrentActiveInstance = this;
         PathingArtifactPickupContext.Reset();
+        _columbinaJumpOrFlySwitchEnabled = false;
+        _columbinaJumpOrFlyTargetAvatarIndex = 0;
         try
         {
         // SuspendableDictionary;
@@ -400,6 +404,7 @@ public partial class PathExecutor
             return;
         }
 
+        InitializeColumbinaJumpOrFlySwitch();
         InitializePathing(task);
         
         // 转换、按传送点分割路径
@@ -1959,6 +1964,41 @@ public partial class PathExecutor
         return true;
     }
 
+    private void InitializeColumbinaJumpOrFlySwitch()
+    {
+        if (_combatScenes is null)
+        {
+            return;
+        }
+
+        var columbinaAvatar = _combatScenes.GetAvatars().FirstOrDefault(avatar => avatar.Name == "哥伦比娅");
+        if (columbinaAvatar is null)
+        {
+            return;
+        }
+
+        var targetAvatarIndex = 0;
+        if (int.TryParse(PartyConfig.AutoFightConfig.GuardianAvatar, out var guardianAvatarIndex)
+            && guardianAvatarIndex >= 1
+            && guardianAvatarIndex <= _combatScenes.GetAvatars().Count
+            && _combatScenes.SelectAvatar(guardianAvatarIndex).Name != "哥伦比娅")
+        {
+            targetAvatarIndex = guardianAvatarIndex;
+        }
+        else
+        {
+            var fallbackAvatarIndex = columbinaAvatar.Index == 1 ? 2 : 1;
+            if (fallbackAvatarIndex <= _combatScenes.GetAvatars().Count
+                && _combatScenes.SelectAvatar(fallbackAvatarIndex).Name != "哥伦比娅")
+            {
+                targetAvatarIndex = fallbackAvatarIndex;
+            }
+        }
+
+        _columbinaJumpOrFlyTargetAvatarIndex = targetAvatarIndex;
+        _columbinaJumpOrFlySwitchEnabled = targetAvatarIndex > 0;
+    }
+
     private bool ValidateElementalActionAvatarIndex(PathingTask task, string action, ElementalType el,
         CombatScenes combatScenes)
     {
@@ -2687,8 +2727,14 @@ public partial class PathExecutor
         // Logger.LogWarning("999");
         bool fastReported = false;  // 抢报一次性短路 bool（fastsync-redesign-parameter-passing spec）
         var hasMainAvatarIndex = !string.IsNullOrWhiteSpace(PartyConfig.MainAvatarIndex);
-        var skipMainAvatarSwitch = hasMainAvatarIndex && ShouldSkipAvatarSwitchForSpecialFlightState();
-        if (skipMainAvatarSwitch)
+        var skipSpecialFlightAvatarSwitch = hasMainAvatarIndex && ShouldSkipAvatarSwitchForSpecialFlightState();
+        var useGuardianForColumbinaJumpOrFly = !skipSpecialFlightAvatarSwitch
+                                                && isPoint
+                                                && _columbinaJumpOrFlySwitchEnabled
+                                                && (waypoint.MoveMode == MoveModeEnum.Jump.Code
+                                                    || waypoint.MoveMode == MoveModeEnum.Fly.Code);
+        var skipMainAvatarSwitch = skipSpecialFlightAvatarSwitch || useGuardianForColumbinaJumpOrFly;
+        if (skipSpecialFlightAvatarSwitch)
         {
             Logger.LogInformation("特殊飞行状态中，跳过行走位切换");
         }
@@ -2742,7 +2788,25 @@ public partial class PathExecutor
         var yellowBlood = (Math.Abs(pixelYellowValue[0] - 50) <= 10 &&
                             Math.Abs(pixelYellowValue[1] - 204) <= 10 &&
                             Math.Abs(pixelYellowValue[2] - 255) <= 10);
-        if (hasMainAvatarIndex && !skipMainAvatarSwitch && !yellowBlood && _combatScenes?.GetAvatars().Count > 1)
+        if (useGuardianForColumbinaJumpOrFly && _combatScenes is not null)
+        {
+            var currentAvatarIndex = _combatScenes.GetActiveAvatarIndex(screen, new AvatarActiveCheckContext());
+            if (currentAvatarIndex > 0 && _combatScenes.SelectAvatar(currentAvatarIndex).Name == "哥伦比娅")
+            {
+                var motionStatus = Bv.GetMotionStatus(screen);
+                if (motionStatus is MotionStatus.Fly or MotionStatus.Climb)
+                {
+                    var motionStatusText = motionStatus == MotionStatus.Fly ? "飞行" : "攀爬";
+                    Logger.LogInformation("当前为{MotionStatus}状态，跳过切换哥伦比娅", motionStatusText);
+                }
+                else
+                {
+                    Logger.LogInformation("跳跃/飞行路段当前为哥伦比娅，切换到 {Index} 号位", _columbinaJumpOrFlyTargetAvatarIndex);
+                    await SwitchAvatar(_columbinaJumpOrFlyTargetAvatarIndex.ToString(), false, task, true);
+                }
+            }
+        }
+        else if (hasMainAvatarIndex && !skipMainAvatarSwitch && !yellowBlood && _combatScenes?.GetAvatars().Count > 1)
         {
             await SwitchAvatar(PartyConfig.MainAvatarIndex, false, task, true);
         }
