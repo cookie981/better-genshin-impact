@@ -2,6 +2,8 @@
 
 public class InputSimulator : IInputSimulator
 {
+    public static Action? InputDispatchRetryTimeoutHandler { get; set; }
+
     public InputSimulator(IKeyboardSimulator keyboardSimulator, IMouseSimulator mouseSimulator, IInputDeviceStateAdaptor inputDeviceStateAdaptor)
     {
         _keyboardSimulator = keyboardSimulator;

@@ -10,6 +10,11 @@ public class Simulation
 {
     public static InputSimulator SendInput { get; } = new();
 
+    static Simulation()
+    {
+        InputSimulator.InputDispatchRetryTimeoutHandler = global::BetterGenshinImpact.GameTask.SystemControl.CloseGame;
+    }
+
     public static MouseEventSimulator MouseEvent { get; } = new();
 
     public static PostMessageSimulator PostMessage(IntPtr hWnd)
