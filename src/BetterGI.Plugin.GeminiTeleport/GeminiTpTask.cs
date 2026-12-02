@@ -20,7 +20,6 @@ using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.GameTask.Runtime;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
-using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
@@ -93,7 +92,6 @@ public sealed class GeminiTpTask : ITpTask
     private readonly string _mapMatchingMethod;
     private readonly GeminiDelayProfile _delays;
     private readonly CultureInfo _cultureInfo;
-    private readonly IStringLocalizer _stringLocalizer;
 
     private readonly GeminiTeleportAssets _assets;
     private readonly SwitchAreaRegionAssets _switchAreaAssets;
@@ -134,7 +132,6 @@ public sealed class GeminiTpTask : ITpTask
 
         var param = new TpTaskParam();
         _cultureInfo = param.GameCultureInfo;
-        _stringLocalizer = param.StringLocalizer;
 
         _assets = GeminiTeleportAssets.Get(_pluginDirectory, _captureRect.Width, _captureRect.Height);
         _switchAreaAssets = SwitchAreaRegionAssets.Get(_pluginDirectory, _captureRect.Width, _captureRect.Height);
@@ -142,7 +139,7 @@ public sealed class GeminiTpTask : ITpTask
 
         _zoomExecutor = new MapZoomExecutor(_runtime, _tpConfig, _settings, _delays, _logger, _ct);
         _dragExecutor = new MapDragExecutor(_runtime, _effectiveMapScaleFactor, _settings, _delays, _assets, _mapMatchingMethod, _logger, _ct);
-        _areaSwitchExecutor = new AreaSwitchExecutor(_runtime, _delays, _assets, _switchAreaAssets, _cultureInfo, _stringLocalizer, _logger, _ct);
+        _areaSwitchExecutor = new AreaSwitchExecutor(_runtime, _delays, _assets, _switchAreaAssets, _cultureInfo, _logger, _ct);
         _confirmExecutor = new TeleportConfirmExecutor(_runtime, _config, _delays, _assets, _welkinTask, _logger, _ct);
 
         _runtime.Input.Foreground.Mouse.LeftButtonUp();

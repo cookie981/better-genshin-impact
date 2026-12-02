@@ -4,13 +4,14 @@ using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.Common;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
+using BetterGenshinImpact.GameTask.I18n;
 using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.GameTask.Runtime;
-using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -42,13 +43,25 @@ internal sealed class AreaSwitchExecutor
 {
     public const double IndependentToTeyvatResetZoom = 2.46d;
 
+    private static readonly FrozenDictionary<string, string> AreaNameGameTextKeys = new Dictionary<string, string>
+    {
+        ["蒙德"] = GameTextKeys.Map.Area.Mondstadt,
+        ["璃月"] = GameTextKeys.Map.Area.Liyue,
+        ["稻妻"] = GameTextKeys.Map.Area.Inazuma,
+        ["须弥"] = GameTextKeys.Map.Area.Sumeru,
+        ["枫丹"] = GameTextKeys.Map.Area.Fontaine,
+        ["纳塔"] = GameTextKeys.Map.Area.Natlan,
+        ["挪德卡莱"] = GameTextKeys.Map.Area.NodKrai,
+        ["至冬"] = GameTextKeys.Map.Area.Snezhnaya,
+        ["尘歌壶"] = GameTextKeys.Map.Area.SereniteaPot,
+    }.ToFrozenDictionary();
+
     private readonly record struct DrawerAreaHit(Rect Rect, int Width, int Height, bool UsedOcr = false, Rect? Springboard = null);
 
     private readonly GameRuntime _runtime;
     private readonly GeminiTeleportAssets _assets;
     private readonly SwitchAreaRegionAssets _switchAssets;
     private readonly CultureInfo _cultureInfo;
-    private readonly Microsoft.Extensions.Localization.IStringLocalizer _stringLocalizer;
     private readonly ILogger _logger;
     private readonly CancellationToken _ct;
     private readonly GeminiDelayProfile _delays;
@@ -60,7 +73,6 @@ internal sealed class AreaSwitchExecutor
         GeminiTeleportAssets assets,
         SwitchAreaRegionAssets switchAssets,
         CultureInfo cultureInfo,
-        Microsoft.Extensions.Localization.IStringLocalizer stringLocalizer,
         ILogger logger,
         CancellationToken ct)
     {
@@ -68,7 +80,6 @@ internal sealed class AreaSwitchExecutor
         _assets = assets;
         _switchAssets = switchAssets;
         _cultureInfo = cultureInfo;
-        _stringLocalizer = stringLocalizer;
         _logger = logger;
         _ct = ct;
         _delays = delays;
@@ -412,6 +423,15 @@ internal sealed class AreaSwitchExecutor
         }
     }
 
+    internal static string GetAreaGameText(string areaName, string gameLanguage)
+    {
+        return AreaNameGameTextKeys.TryGetValue(areaName, out var key)
+            ? GameTextService.Instance.Get(key, gameLanguage)
+            : areaName;
+    }
+
+    private string GetAreaGameText(string areaName) => GetAreaGameText(areaName, _cultureInfo.Name);
+
     private Rect? TryFindAreaByOcr(ImageRegion ra, string areaName)
     {
         var list = ra.FindMulti(new RecognitionObject
@@ -425,7 +445,7 @@ internal sealed class AreaSwitchExecutor
         });
         try
         {
-            string localized = _stringLocalizer.WithCultureGet(_cultureInfo, areaName);
+            string localized = GetAreaGameText(areaName);
             var hit = list.OrderByDescending(r => r.Y).FirstOrDefault(r => r.Text.Contains(localized));
             return hit is null ? null : new Rect(hit.X, hit.Y, hit.Width, hit.Height);
         }
