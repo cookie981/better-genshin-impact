@@ -24,9 +24,9 @@ internal static class DragRunwayPlanner
     private const double RunwayScreenMargin1080 = 22.0;
     private const double IconAvoidRadius1080 = 45.0;
     private const double FailedStartAvoidRadius1080 = 55.0;
-    private const double OuterEdgeSafeMinInset1080 = 4.0;
-    private const double OuterEdgeSafeMaxInset1080 = 10.0;
-    private const double OuterEdgeAnchorInset1080 = 6.0;
+    private const double OuterEdgeSafeMinInset1080 = 1.0;
+    private const double OuterEdgeSafeMaxInset1080 = 4.0;
+    private const double OuterEdgeAnchorInset1080 = 2.0;
     private const double InteriorStartMinX1080 = 195.0;
     private const double InteriorStartMaxX1080 = 1724.0;
     private const double InteriorStartMinY1080 = 181.0;
@@ -132,7 +132,7 @@ internal static class DragRunwayPlanner
             }
         }
 
-        // 四边都提供内缩 6 px 的贴边候选，统一避让传送点图标和失败起点。
+        // 四边都提供内缩 2 px 的贴边候选，统一避让传送点图标和失败起点。
         const double edge = OuterEdgeAnchorInset1080;
         const double right = TeleportClickSafeZone.ScreenWidth1080 - edge;
         const double bottom = TeleportClickSafeZone.ScreenHeight1080 - edge;
@@ -234,7 +234,7 @@ internal static class DragRunwayPlanner
 
             if (aCompletes)
             {
-                // 同样能一步拖到位时，优先画布内安全起点，避开 6px 极边缘触发窗口边栏无响应。
+                // 同样能一步拖到位时，优先画布内安全起点，降低极边缘起拖无响应的风险。
                 bool aEdge = IsInOuterEdgeSafeStrip1080(a.Start.X, a.Start.Y);
                 bool bEdge = IsInOuterEdgeSafeStrip1080(b.Start.X, b.Start.Y);
                 if (aEdge != bEdge)

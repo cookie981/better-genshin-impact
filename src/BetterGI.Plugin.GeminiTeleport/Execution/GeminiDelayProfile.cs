@@ -25,7 +25,7 @@ internal sealed class GeminiDelayProfile
     public int OptionListReclickPreDownMs => Interpolate(OperationDelayScale, 12, 15, 22);
     public int DragPreHoldMs => OperationStepDelayMs;
 
-    public int SwallowProbeMs => Interpolate(RecognitionDelayScale, 180, 220, 280);
+    public int SwallowProbeMs => Interpolate(RecognitionDelayScale, 220, 280, 360);
     public int FadeFirstDelayMs => Interpolate(RecognitionDelayScale, 200, 220, 280);
     public int RepressGapMs => Interpolate(RecognitionDelayScale, 250, 280, 360);
     public int UndergroundToGroundDelayMs => Interpolate(RecognitionDelayScale, 70, 100, 160);
