@@ -1,3 +1,4 @@
+using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.Core.Recognition;
 using BetterGenshinImpact.GameTask;
 using BetterGenshinImpact.GameTask.Model.Area;
@@ -110,7 +111,7 @@ internal sealed class SwitchAreaRegionAssets
                 Threshold = MatchThreshold
             }.InitTemplate();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
             return null;
         }

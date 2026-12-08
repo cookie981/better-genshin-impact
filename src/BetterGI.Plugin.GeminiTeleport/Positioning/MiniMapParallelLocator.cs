@@ -1,3 +1,4 @@
+using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.Common;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
@@ -31,7 +32,7 @@ internal static class MiniMapParallelLocator
     private const double BlankMiniMapMinStdDev = 12.0d;
 
     /// <summary>
-    /// 启动前先检查当前帧状态：若已在大地图界面则标记并返回 null；若在主界面且存在新鲜导航先验则截小地图后立刻起后台任务。
+    /// 有新鲜导航先验才截图：若已在大地图则标记并退出；若在主界面则启动后台定位。
     /// </summary>
     public static Task<MiniMapLocateResult?>? TryStartBeforeOpenMap(
         GameRuntime runtime,
@@ -39,8 +40,10 @@ internal static class MiniMapParallelLocator
         string mapName,
         string mapMatchingMethod,
         ILogger logger,
+        CancellationToken ct,
         out bool alreadyInBigMap)
     {
+        ct.ThrowIfCancellationRequested();
         alreadyInBigMap = false;
         Mat? miniMapCopy = null;
         Point2f navImg;
@@ -50,6 +53,11 @@ internal static class MiniMapParallelLocator
         try
         {
             NavigationPositionCache.InvalidateIfRuntimeChanged(runtime);
+            if (!NavigationPositionCache.TryGetNavImagePrior(NavPriorMaxAgeMs, out navImg, out navAgeMs))
+            {
+                return null;
+            }
+
             using var ra = runtime.CaptureToRectArea();
             using var scaleBtn = ra.Find(assets.MapScaleButtonRo);
             if (scaleBtn.IsExist())
@@ -59,7 +67,6 @@ internal static class MiniMapParallelLocator
             }
 
             if (!Bv.IsInMainUi(ra)
-                || !NavigationPositionCache.TryGetNavImagePrior(NavPriorMaxAgeMs, out navImg, out navAgeMs)
                 || MapManager.GetMap(mapName, mapMatchingMethod) is not SceneBaseMapByTemplateMatch templateMap
                 || !IsPointWithinMapBounds(navImg, templateMap.MapSize)
                 || navImg.X <= 1
@@ -82,14 +89,14 @@ internal static class MiniMapParallelLocator
             using var sub = new Mat(ra.SrcMat, new Rect(x, y, w, h));
             miniMapCopy = sub.Clone();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
-            miniMapCopy?.Dispose();
             logger.LogDebug(ex, "[GeminiLocate] 开图前小地图截图失败，跳过 L1 并行定位");
             return null;
         }
 
         Mat capturedMini = miniMapCopy;
+        // 即使在线程池排队期间取消，也要进入任务释放截取副本。
         return Task.Run(() =>
         {
             var sw = Stopwatch.StartNew();
@@ -97,6 +104,7 @@ internal static class MiniMapParallelLocator
             {
                 using (capturedMini)
                 {
+                    ct.ThrowIfCancellationRequested();
                     // 空白雾帧/黑屏渐入保护：若小地图方差过低（< 12.0），直接放弃以免模板匹配漂移
                     Cv2.MeanStdDev(capturedMini, out _, out var stdDev);
                     double avgStdDev = (stdDev.Val0 + stdDev.Val1 + stdDev.Val2) / 3.0d;
@@ -105,7 +113,9 @@ internal static class MiniMapParallelLocator
                         return null;
                     }
 
+                    ct.ThrowIfCancellationRequested();
                     Point2f imgPos = sceneMap.GetMiniMapPosition(capturedMini, navImg.X, navImg.Y, rank: 0);
+                    ct.ThrowIfCancellationRequested();
                     if (!IsPointWithinMapBounds(imgPos, sceneMap.MapSize))
                     {
                         return null;
@@ -133,7 +143,7 @@ internal static class MiniMapParallelLocator
                         sw.Elapsed.TotalMilliseconds);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
             {
                 logger.LogDebug(ex, "[GeminiLocate] L1 小地图并行定位异常");
                 return null;
@@ -153,23 +163,13 @@ internal static class MiniMapParallelLocator
     {
         if (task is null)
         {
+            ct.ThrowIfCancellationRequested();
             return null;
         }
 
-        if (!task.IsCompleted && extraWaitBudgetMs > 0)
+        if (!task.IsCompleted && extraWaitBudgetMs > 0 && !ct.IsCancellationRequested)
         {
-            var delay = Task.Delay(extraWaitBudgetMs, ct);
-            if (await Task.WhenAny(task, delay) == delay)
-            {
-                try
-                {
-                    await delay;
-                }
-                catch (OperationCanceledException)
-                {
-                    // 取消只结束宽限等待，下面仍需等定位任务退出。
-                }
-            }
+            await Task.WhenAny(task, Task.Delay(extraWaitBudgetMs, ct));
         }
 
         if (!task.IsCompleted)
@@ -177,7 +177,9 @@ internal static class MiniMapParallelLocator
             logger.LogDebug("[GeminiLocate] L1 小地图仍在收尾，同步等待其安全退出避免状态竞争");
         }
 
-        return await task;
+        var result = await task;
+        ct.ThrowIfCancellationRequested();
+        return result;
     }
 
     internal static double GetMaxLocalJumpImagePx(double navAgeMs)

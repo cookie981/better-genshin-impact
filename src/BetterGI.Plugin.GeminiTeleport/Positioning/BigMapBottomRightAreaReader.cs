@@ -1,3 +1,4 @@
+using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.Core.Recognition.OCR;
 using BetterGenshinImpact.GameTask.AutoTrackPath.Model;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
@@ -148,7 +149,7 @@ internal static class BigMapBottomRightAreaReader
                 OcrPath = ocrPath,
             };
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
             logger.LogDebug(ex, "[GeminiLocate] 大地图右下角地区识别失败");
             return BottomRightAreaResult.Unknown with
@@ -230,10 +231,7 @@ internal static class BigMapBottomRightAreaReader
         }
 
         using var text = new Mat(gray, new Rect(bounds.Left, 0, bounds.Right - bounds.Left, roi.Height));
-        using var padded = new Mat();
-        Cv2.CopyMakeBorder(text, padded, 4, 4, 4, 4, BorderTypes.Isolated, Scalar.All(0));
-        Cv2.BitwiseNot(padded, padded);
-        return padded.Clone();
+        return PadAndInvert(text);
     }
 
     // The caller owns the returned OCR input.
@@ -261,10 +259,23 @@ internal static class BigMapBottomRightAreaReader
         }
 
         using var text = new Mat(ink, new Rect(bounds.Left, 0, bounds.Right - bounds.Left, roi.Height));
-        using var padded = new Mat();
-        Cv2.CopyMakeBorder(text, padded, 4, 4, 4, 4, BorderTypes.Isolated, Scalar.All(0));
-        Cv2.BitwiseNot(padded, padded);
-        return padded.Clone();
+        return PadAndInvert(text);
+    }
+
+    private static Mat PadAndInvert(Mat text)
+    {
+        var padded = new Mat();
+        try
+        {
+            Cv2.CopyMakeBorder(text, padded, 4, 4, 4, 4, BorderTypes.Isolated, Scalar.All(0));
+            Cv2.BitwiseNot(padded, padded);
+            return padded;
+        }
+        catch
+        {
+            padded.Dispose();
+            throw;
+        }
     }
 
     // Keep the crop geometry so OCR boxes can be translated back to the capture.

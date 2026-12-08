@@ -1,3 +1,4 @@
+using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.Core.Recognition.OpenCv.FeatureMatch;
 using BetterGenshinImpact.GameTask.Common.Map.Maps;
@@ -7,6 +8,8 @@ using BetterGenshinImpact.Helpers.Extensions;
 using OpenCvSharp;
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using OpenCvSharp.Features2D;
 
 namespace BetterGI.Plugin.GeminiTeleport;
 
@@ -80,7 +83,7 @@ internal static class BigMapRegionMatcher
             keyPointCount = count;
             return true;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
             return false;
         }
@@ -106,7 +109,7 @@ internal static class BigMapRegionMatcher
     /// 提瓦特全图 Lowe 比例检验中心定位（返回 256 尺度图像中心坐标，杜绝黑海/黑雾帧 1-NN 幻觉，失败返回 default）。
     /// </summary>
     public static (Point2f Center, Rect Rect) TryTeyvatFullKnnPosition(
-        SceneBaseMap teyvat, Mat greyBigMapMat, bool includeRect = false)
+        SceneBaseMap teyvat, Mat greyBigMapMat, bool includeRect = false, SiftQueryCache? queryCache = null)
     {
         if (teyvat is null || greyBigMapMat is null || greyBigMapMat.Empty())
         {
@@ -119,8 +122,8 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        using var greyResized = ResizeHelper.Resize(greyBigMapMat, 1d / 4);
-        var match = MatchPosition(teyvat, layer.TrainKeyPoints, layer.TrainDescriptors, greyResized, includeRect);
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var match = (queryCache ?? ownedQueryCache!).Get(4).MatchPosition(layer.TrainKeyPoints, layer.TrainDescriptors, includeRect);
         return float.IsFinite(match.Center.X) && float.IsFinite(match.Center.Y) && !match.Center.IsEmpty() ? match : default;
     }
 
@@ -135,7 +138,8 @@ internal static class BigMapRegionMatcher
         double currentZoom,
         bool allowOneNnFallback,
         out bool usedOneNn,
-        bool includeRect = false)
+        bool includeRect = false,
+        SiftQueryCache? queryCache = null)
     {
         usedOneNn = false;
         double fetchRadius = genshinRadius > 0 ? Math.Max(genshinRadius, GetLocalPositionFetchRadius(teyvat, currentZoom)) : 0;
@@ -150,8 +154,9 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        using var greyResized = ResizeHelper.Resize(greyBigMapMat, 1d / 4);
-        var match = MatchPosition(teyvat, merged.KeyPointArray, mergedDescriptor, greyResized, includeRect);
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var query = (queryCache ?? ownedQueryCache!).Get(4);
+        var match = query.MatchPosition(merged.KeyPointArray, mergedDescriptor, includeRect);
         if (!match.Center.IsEmpty() || !allowOneNnFallback)
         {
             return match;
@@ -159,7 +164,7 @@ internal static class BigMapRegionMatcher
 
         try
         {
-            var oneNn = teyvat.SiftMatcher.Match(merged.KeyPointArray, mergedDescriptor, greyResized);
+            var oneNn = query.MatchPosition(merged.KeyPointArray, mergedDescriptor, includeRect: false, useOneNn: true).Center;
             if (float.IsFinite(oneNn.X) && float.IsFinite(oneNn.Y) && !oneNn.IsEmpty())
             {
                 usedOneNn = true;
@@ -168,7 +173,7 @@ internal static class BigMapRegionMatcher
 
             return default;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
             return default;
         }
@@ -182,7 +187,8 @@ internal static class BigMapRegionMatcher
         Mat greyBigMapMat,
         Point2f genshinCenter,
         double genshinRadius,
-        double currentZoom)
+        double currentZoom,
+        SiftQueryCache? queryCache = null)
     {
         double effectiveRadius = GetLocalRectRadius(teyvat, genshinRadius, currentZoom);
 
@@ -197,8 +203,8 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        using var greyResized = ResizeHelper.Resize(greyBigMapMat, 1d / 4);
-        var rect256 = teyvat.SiftMatcher.KnnMatchRect(merged.KeyPointArray, mergedDescriptor, greyResized);
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var rect256 = (queryCache ?? ownedQueryCache!).Get(4).MatchRect(merged.KeyPointArray, mergedDescriptor);
         return IsLocalRectValid(rect256, teyvat, greyBigMapMat.Size(), genshinCenter, effectiveRadius, isTeyvat: true)
             ? rect256
             : default;
@@ -213,7 +219,8 @@ internal static class BigMapRegionMatcher
         Point2f priorGenshin,
         double radiusGenshin,
         double currentZoom,
-        bool includeRect = false)
+        bool includeRect = false,
+        SiftQueryCache? queryCache = null)
     {
         double effectiveRadius = radiusGenshin > 0 || scene is MoonCanonMap
             ? Math.Max(radiusGenshin, GetLocalPositionFetchRadius(scene, currentZoom))
@@ -227,12 +234,9 @@ internal static class BigMapRegionMatcher
         using (subDesc)
         {
             return MatchPositionWithDownscaleFallback(
-                scene,
-                subKps,
-                subDesc,
-                greyBigMapMat,
-                includeRect,
-                allowFullResFallback: scene is not SeaOfBygoneErasMap);
+                subKps, subDesc, greyBigMapMat, includeRect,
+                allowFullResFallback: scene is not SeaOfBygoneErasMap,
+                queryCache);
         }
     }
 
@@ -240,7 +244,7 @@ internal static class BigMapRegionMatcher
     /// 非提瓦特独立地图全图 Lowe 比例检验中心定位（优先 0.5x 降采样提速，使用 KnnMatch 替代宿主 1-NN，防止暗边误匹配反转）。
     /// </summary>
     public static (Point2f Center, Rect Rect) TryNonTeyvatFullKnnPosition(
-        SceneBaseMap scene, Mat greyBigMapMat, bool includeRect = false)
+        SceneBaseMap scene, Mat greyBigMapMat, bool includeRect = false, SiftQueryCache? queryCache = null)
     {
         if (scene is null
             || greyBigMapMat is null
@@ -257,12 +261,9 @@ internal static class BigMapRegionMatcher
         }
 
         return MatchPositionWithDownscaleFallback(
-            scene,
-            layer.TrainKeyPoints,
-            layer.TrainDescriptors,
-            greyBigMapMat,
-            includeRect,
-            allowFullResFallback: scene is not SeaOfBygoneErasMap);
+            layer.TrainKeyPoints, layer.TrainDescriptors, greyBigMapMat, includeRect,
+            allowFullResFallback: scene is not SeaOfBygoneErasMap,
+            queryCache);
     }
 
     /// <summary>
@@ -285,12 +286,10 @@ internal static class BigMapRegionMatcher
         }
 
         return MatchRectWithDownscaleFallback(
-            scene,
-            layer.TrainKeyPoints,
-            layer.TrainDescriptors,
-            greyBigMapMat,
+            layer.TrainKeyPoints, layer.TrainDescriptors, greyBigMapMat,
             rect => IsRectSizeAndAspectValid(rect, minWidth: 40, minHeight: 25, greyBigMapMat.Width, greyBigMapMat.Height),
-            allowFullResFallback: scene is not SeaOfBygoneErasMap);
+            allowFullResFallback: scene is not SeaOfBygoneErasMap,
+            queryCache: null);
     }
 
     /// <summary>
@@ -301,7 +300,8 @@ internal static class BigMapRegionMatcher
         Mat greyBigMapMat,
         Point2f priorGenshin,
         double radiusGenshin,
-        double currentZoom)
+        double currentZoom,
+        SiftQueryCache? queryCache = null)
     {
         double effectiveRadius = GetLocalRectRadius(scene, radiusGenshin, currentZoom);
 
@@ -313,12 +313,10 @@ internal static class BigMapRegionMatcher
         using (subDesc)
         {
             return MatchRectWithDownscaleFallback(
-                scene,
-                subKps,
-                subDesc,
-                greyBigMapMat,
+                subKps, subDesc, greyBigMapMat,
                 rect => IsLocalRectValid(rect, scene, greyBigMapMat.Size(), priorGenshin, effectiveRadius, isTeyvat: false),
-                allowFullResFallback: scene is not SeaOfBygoneErasMap);
+                allowFullResFallback: scene is not SeaOfBygoneErasMap,
+                queryCache);
         }
     }
 
@@ -340,34 +338,20 @@ internal static class BigMapRegionMatcher
     }
 
     private static (Point2f Center, Rect Rect) MatchPositionWithDownscaleFallback(
-        SceneBaseMap scene,
-        KeyPoint[] kps,
-        Mat desc,
-        Mat greyBigMapMat,
-        bool includeRect,
-        bool allowFullResFallback)
+        KeyPoint[] kps, Mat desc, Mat greyBigMapMat, bool includeRect, bool allowFullResFallback, SiftQueryCache? queryCache)
     {
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var queries = queryCache ?? ownedQueryCache!;
         if (greyBigMapMat.Width > 1000)
         {
-            using var halfGrey = ResizeHelper.Resize(greyBigMapMat, 0.5);
-            var match = MatchPosition(scene, kps, desc, halfGrey, includeRect);
+            var match = queries.Get(2).MatchPosition(kps, desc, includeRect);
             if (!match.Center.IsEmpty())
             {
                 return match;
             }
         }
 
-        return allowFullResFallback
-            ? MatchPosition(scene, kps, desc, greyBigMapMat, includeRect)
-            : default;
-    }
-
-    private static (Point2f Center, Rect Rect) MatchPosition(
-        SceneBaseMap scene, KeyPoint[] kps, Mat desc, Mat query, bool includeRect)
-    {
-        return includeRect
-            ? GetViewportFromCorners(scene.SiftMatcher.KnnMatchCorners(kps, desc, query))
-            : (scene.SiftMatcher.KnnMatch(kps, desc, query), default);
+        return allowFullResFallback ? queries.Get(1).MatchPosition(kps, desc, includeRect) : default;
     }
 
     internal static (Point2f Center, Rect Rect) GetViewportFromCorners(Point2f[] corners)
@@ -395,23 +379,52 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        // 跨越投影奇点时交点在对角线段之外，不能把四角外接框用于点击。
-        var rect = t is > 0 and < 1 && u is > 0 and < 1 ? Cv2.BoundingRect(corners) : default;
+        // 跨越投影奇点或跨黑沟外推产生明显梯形/旋转畸变时，不能把外接框当作可靠点击框。
+        bool validQuad = t is > 0 and < 1 && u is > 0 and < 1 && IsAxisAlignedViewportQuad(corners);
+        var rect = validQuad ? Cv2.BoundingRect(corners) : default;
         return (center, rect);
     }
 
-    private static Rect MatchRectWithDownscaleFallback(
-        SceneBaseMap scene,
-        KeyPoint[] kps,
-        Mat desc,
-        Mat greyBigMapMat,
-        Func<Rect, bool> validator,
-        bool allowFullResFallback)
+    internal static bool IsAxisAlignedViewportQuad(Point2f[] corners)
     {
+        if (corners.Length != 4)
+        {
+            return false;
+        }
+
+        // ProjectCorners 顺序：p0=左上, p1=左下, p2=右下, p3=右上
+        var p0 = corners[0];
+        var p1 = corners[1];
+        var p2 = corners[2];
+        var p3 = corners[3];
+        double topW = p3.X - p0.X;
+        double botW = p2.X - p1.X;
+        double leftH = p1.Y - p0.Y;
+        double rightH = p2.Y - p3.Y;
+        if (topW <= 1 || botW <= 1 || leftH <= 1 || rightH <= 1)
+        {
+            return false;
+        }
+
+        double maxW = Math.Max(topW, botW);
+        double maxH = Math.Max(leftH, rightH);
+        return Math.Abs(topW - botW) <= maxW * 0.06
+               && Math.Abs(leftH - rightH) <= maxH * 0.06
+               && Math.Abs(p3.Y - p0.Y) <= maxW * 0.04
+               && Math.Abs(p2.Y - p1.Y) <= maxW * 0.04
+               && Math.Abs(p1.X - p0.X) <= maxH * 0.04
+               && Math.Abs(p2.X - p3.X) <= maxH * 0.04;
+    }
+
+    private static Rect MatchRectWithDownscaleFallback(
+        KeyPoint[] kps, Mat desc, Mat greyBigMapMat, Func<Rect, bool> validator,
+        bool allowFullResFallback, SiftQueryCache? queryCache)
+    {
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var queries = queryCache ?? ownedQueryCache!;
         if (greyBigMapMat.Width > 1000)
         {
-            using var halfGrey = ResizeHelper.Resize(greyBigMapMat, 0.5);
-            var fastRect = scene.SiftMatcher.KnnMatchRect(kps, desc, halfGrey);
+            var fastRect = queries.Get(2).MatchRect(kps, desc);
             if (validator(fastRect))
             {
                 return fastRect;
@@ -423,8 +436,116 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        var fullRect = scene.SiftMatcher.KnnMatchRect(kps, desc, greyBigMapMat);
+        var fullRect = queries.Get(1).MatchRect(kps, desc);
         return validator(fullRect) ? fullRect : default;
+    }
+
+    // A single frame can use different training radii for Rect and center matching.
+    internal sealed class SiftQueryCache(Mat greyFrame) : IDisposable
+    {
+        private readonly Dictionary<int, SiftQuery> _queries = [];
+
+        internal SiftQuery Get(int downscale)
+        {
+            if (!_queries.TryGetValue(downscale, out var query))
+            {
+                using var resized = downscale == 1 ? null : ResizeHelper.Resize(greyFrame, 1.0 / downscale);
+                query = new SiftQuery(resized ?? greyFrame);
+                _queries.Add(downscale, query);
+            }
+
+            return query;
+        }
+
+        public void Dispose()
+        {
+            foreach (var query in _queries.Values)
+            {
+                query.Dispose();
+            }
+        }
+    }
+
+    internal sealed class SiftQuery : IDisposable
+    {
+        private readonly Mat _descriptors = new();
+        private readonly KeyPoint[] _keyPoints;
+        private readonly Size _size;
+
+        internal SiftQuery(Mat grey)
+        {
+            try
+            {
+                using var sift = SIFT.Create();
+                sift.DetectAndCompute(grey, null!, out _keyPoints, _descriptors);
+                _size = grey.Size();
+            }
+            catch
+            {
+                _descriptors.Dispose();
+                throw;
+            }
+        }
+
+        public void Dispose() => _descriptors.Dispose();
+
+        internal (Point2f Center, Rect Rect) MatchPosition(
+            KeyPoint[] trainPoints, Mat trainDesc, bool includeRect, bool useOneNn = false)
+        {
+            using var homography = FindHomography(trainPoints, trainDesc, useOneNn);
+            if (homography is null || homography.Empty())
+            {
+                return default;
+            }
+
+            return includeRect
+                ? GetViewportFromCorners(ProjectCorners(homography))
+                : (Cv2.PerspectiveTransform([new Point2f(_size.Width / 2f, _size.Height / 2f)], homography)[0], default);
+        }
+
+        internal Rect MatchRect(KeyPoint[] trainPoints, Mat trainDesc)
+        {
+            using var homography = FindHomography(trainPoints, trainDesc, useOneNn: false);
+            return homography is not null && !homography.Empty()
+                ? GetViewportFromCorners(ProjectCorners(homography)).Rect
+                : default;
+        }
+
+        private Point2f[] ProjectCorners(Mat homography) => Cv2.PerspectiveTransform(
+            [new Point2f(0, 0), new(0, _size.Height), new(_size.Width, _size.Height), new(_size.Width, 0)], homography);
+
+        private Mat? FindHomography(KeyPoint[] trainPoints, Mat trainDesc, bool useOneNn)
+        {
+            if (_descriptors.Empty())
+            {
+                return null;
+            }
+
+            using var matcher = DescriptorMatcher.Create(DescriptorMatcherType.FlannBased.ToString());
+            DMatch[] matches;
+            if (useOneNn)
+            {
+                var nearest = matcher.Match(_descriptors, trainDesc);
+                double minDistance = nearest.Select(m => (double)m.Distance).DefaultIfEmpty(1000).Min();
+                double cutoff = Math.Max(Math.Min(minDistance, 1000) * 2, 0.02);
+                matches = nearest.Where(m => m.Distance < cutoff).ToArray();
+            }
+            else
+            {
+                matches = matcher.KnnMatch(_descriptors, trainDesc, k: 2)
+                    .Where(pair => pair.Length == 2 && pair[0].Distance < 0.75 * pair[1].Distance)
+                    .Select(pair => pair[0]).ToArray();
+            }
+
+            if (matches.Length < (useOneNn ? 4 : 7))
+            {
+                return null;
+            }
+
+            var source = matches.Select(m => new Point2d(_keyPoints[m.QueryIdx].Pt.X, _keyPoints[m.QueryIdx].Pt.Y));
+            var target = matches.Select(m => new Point2d(trainPoints[m.TrainIdx].Pt.X, trainPoints[m.TrainIdx].Pt.Y));
+            return Cv2.FindHomography(source, target, HomographyMethods.Ransac, 3.0);
+        }
     }
 
     private static bool TryBuildTeyvatMergedBlock(
@@ -563,13 +684,24 @@ internal static class BigMapRegionMatcher
         }
 
         subKps = new KeyPoint[idx.Count];
-        subDesc = new Mat(idx.Count, layer.TrainDescriptors.Cols, MatType.CV_32FC1);
-        for (int j = 0; j < idx.Count; j++)
+        var descriptors = new Mat(idx.Count, layer.TrainDescriptors.Cols, MatType.CV_32FC1);
+        try
         {
-            subKps[j] = layer.TrainKeyPoints[idx[j]];
-            layer.TrainDescriptors.Row(idx[j]).CopyTo(subDesc.Row(j));
+            for (int j = 0; j < idx.Count; j++)
+            {
+                subKps[j] = layer.TrainKeyPoints[idx[j]];
+                using var source = layer.TrainDescriptors.Row(idx[j]);
+                using var destination = descriptors.Row(j);
+                source.CopyTo(destination);
+            }
+        }
+        catch
+        {
+            descriptors.Dispose();
+            throw;
         }
 
+        subDesc = descriptors;
         return true;
     }
 

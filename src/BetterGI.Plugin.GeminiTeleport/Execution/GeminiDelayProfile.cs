@@ -27,10 +27,13 @@ internal sealed class GeminiDelayProfile
 
     public int SwallowProbeMs => Interpolate(RecognitionDelayScale, 220, 280, 360);
     public int FadeFirstDelayMs => Interpolate(RecognitionDelayScale, 200, 220, 280);
+    public int FadeFirstPollMs => Math.Min(FadeFirstDelayMs, Interpolate(RecognitionDelayScale, 45, 60, 90));
     public int RepressGapMs => Interpolate(RecognitionDelayScale, 250, 280, 360);
-    public int UndergroundToGroundDelayMs => Interpolate(RecognitionDelayScale, 70, 100, 160);
+    public int BigMapInputReadyDelayMs => Interpolate(RecognitionDelayScale, 50, 65, 90);
+    public int UndergroundToGroundDelayMs => Interpolate(RecognitionDelayScale, 75, 95, 130);
+    public int UndergroundToGroundPollTimeoutMs => Interpolate(RecognitionDelayScale, 250, 320, 450);
     public int WheelSettleMs => Interpolate(RecognitionDelayScale, 55, 75, 130);
-    public int SliderZoomMotionWaitMs => Interpolate(RecognitionDelayScale, 90, 110, 160);
+    public int SliderZoomMotionWaitMs => Interpolate(RecognitionDelayScale, 160, 200, 280);
     public int SliderZoomMinSettleShortMs => Interpolate(RecognitionDelayScale, 35, 45, 70);
     public int SliderZoomMinSettleLongMs => Interpolate(RecognitionDelayScale, 70, 85, 120);
     public int SliderZoomStableTimeoutShortMs => Interpolate(RecognitionDelayScale, 180, 210, 300);

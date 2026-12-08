@@ -1,4 +1,5 @@
 using BetterGenshinImpact.Core.Recognition;
+using BetterGenshinImpact.Core.Recognition.OpenCv;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Model.Area;
 using OpenCvSharp;
@@ -9,7 +10,7 @@ using System.Linq;
 namespace BetterGI.Plugin.GeminiTeleport;
 
 /// <summary>
-/// 多语言复苏弹窗检测器（替代主程序 internal 的 Bv.IsInRevivePrompt）。
+/// 主界面模板判定和复苏弹窗识别。
 /// </summary>
 internal static class GeminiVision
 {
@@ -22,10 +23,40 @@ internal static class GeminiVision
         "Rianima",
     ];
 
+    public static bool HasPixels(ImageRegion region) => !region.SrcMat.IsDisposed && !region.SrcMat.Empty();
+
+    public static bool HasPaimonMenuFast(ImageRegion captureRa) =>
+        HasPixels(captureRa) && FindTemplateWithinFrame(captureRa, ElementRecognition.Get("PaimonMenu", captureRa));
+
+    private static bool FindTemplateWithinFrame(ImageRegion region, RecognitionObject ro)
+    {
+        var roi = ro.RegionOfInterest;
+        if (roi != default)
+        {
+            var clipped = roi.ClampTo(region.Width, region.Height);
+            if (clipped.Width <= 0 || clipped.Height <= 0)
+            {
+                return false;
+            }
+
+            if (clipped != roi)
+            {
+                // Clone 按值复制 ROI，保留宿主缓存的模板引用。
+                ro = ro.Clone();
+                ro.RegionOfInterest = clipped;
+            }
+        }
+
+        using var match = region.Find(ro);
+        return match.IsExist();
+    }
+
+    private static bool HasConfirmPromptTemplate(ImageRegion region) =>
+        FindTemplateWithinFrame(region, RecognitionAssets.Get("AutoFight", "Confirm", region));
+
     public static bool IsInRevivePrompt(ImageRegion region)
     {
-        using var confirmRectArea = region.Find(RecognitionAssets.Get("AutoFight", "Confirm", region));
-        if (!confirmRectArea.IsEmpty())
+        if (HasPixels(region) && HasConfirmPromptTemplate(region))
         {
             var list = region.FindMulti(new RecognitionObject
             {

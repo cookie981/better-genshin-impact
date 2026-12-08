@@ -416,7 +416,7 @@ internal sealed class AreaSwitchExecutor
             double zoom = measureZoom();
             return zoom is >= 1.0 and <= 6.0 ? zoom : fallback;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
             _logger.LogDebug(ex, "[GeminiSwitch] 切区后读取缩放失败，使用 {Zoom:0.00}", fallback);
             return fallback;
@@ -470,7 +470,7 @@ internal sealed class AreaSwitchExecutor
                     return true;
                 }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
             {
                 _logger.LogDebug("[GeminiSwitch] 检测地区菜单关闭按钮异常: {Msg}", ex.Message);
             }
