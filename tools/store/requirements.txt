@@ -1,0 +1,2 @@
+# 生成商店索引（store_index.py）
+requests>=2.31

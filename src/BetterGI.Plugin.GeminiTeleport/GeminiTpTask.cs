@@ -2833,15 +2833,17 @@ public sealed class GeminiTpTask : ITpTask
 
         const int maxPress = 16;
         int swallowProbeMs = _delays.SwallowProbeMs;
+        int confirmWindowMs = Math.Clamp(swallowProbeMs, 220, 320);
         int renderToleranceMs = _delays.GetBigMapRenderToleranceMs(retryCount) + GetExtraBigMapRenderMs(mapName);
         int pressCount = 0;
 
-        while (true)
+        while (pressCount < maxPress)
         {
             _ct.ThrowIfCancellationRequested();
             _runtime.Input.Foreground.SimulateAction(GIActions.OpenMap);
             pressCount++;
 
+            bool inBigMap = false;
             bool leftMainUi = false;
             long probeDeadline = Environment.TickCount64 + swallowProbeMs;
             while (Environment.TickCount64 < probeDeadline)
@@ -2850,7 +2852,8 @@ public sealed class GeminiTpTask : ITpTask
                 using var raP = _runtime.CaptureToRectArea();
                 if (IsInBigMapUiViaAssets(raP))
                 {
-                    return true;
+                    inBigMap = true;
+                    break;
                 }
 
                 if (!Bv.IsInMainUi(raP))
@@ -2862,39 +2865,88 @@ public sealed class GeminiTpTask : ITpTask
                 await PreciseDelayHelper.DelayAsync(_runtime, 12, _ct);
             }
 
-            if (!leftMainUi)
+            if (!inBigMap && !leftMainUi)
             {
-                if (pressCount >= maxPress)
+                if (pressCount == maxPress)
                 {
                     _logger.LogWarning("按 M {PressCount} 次仍在主界面，交回上层兜底", pressCount);
-                    return false;
                 }
 
                 continue;
             }
 
-            if (await WaitForBigMapUiOrTimeoutAsync(renderToleranceMs))
+            if (!inBigMap && !await WaitForBigMapUiOrTimeoutAsync(renderToleranceMs))
             {
-                return true;
-            }
-
-            using var raEnd = _runtime.CaptureToRectArea();
-            if (IsInBigMapUiViaAssets(raEnd))
-            {
-                return true;
-            }
-
-            if (Bv.IsInMainUi(raEnd))
-            {
-                if (pressCount >= maxPress)
+                using var raEnd = _runtime.CaptureToRectArea();
+                if (!IsInBigMapUiViaAssets(raEnd))
                 {
+                    if (Bv.IsInMainUi(raEnd))
+                    {
+                        continue;
+                    }
+
                     return false;
                 }
+            }
 
+            if (pressCount < 2 || await ConfirmBigMapStaysOpenAfterMultiPressAsync(confirmWindowMs))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> ConfirmBigMapStaysOpenAfterMultiPressAsync(int confirmWindowMs, long deadlineTick = long.MaxValue)
+    {
+        const int pollMs = 25;
+        long? confirmDeadline = Environment.TickCount64 + confirmWindowMs;
+        long recoveryDeadline = 0;
+        while (true)
+        {
+            _ct.ThrowIfCancellationRequested();
+            long pollDeadline = Math.Min(confirmDeadline ?? recoveryDeadline, deadlineTick);
+            long remainingMs = pollDeadline - Environment.TickCount64;
+            await PreciseDelayHelper.DelayAsync(_runtime, (int)Math.Clamp(remainingMs, 0, pollMs), _ct);
+            _ct.ThrowIfCancellationRequested();
+            if (Environment.TickCount64 >= deadlineTick)
+            {
+                return false;
+            }
+
+            using var ra = _runtime.CaptureToRectArea();
+            bool inBigMap = IsInBigMapUiViaAssets(ra);
+            long now = Environment.TickCount64;
+            if (now >= deadlineTick)
+            {
+                return false;
+            }
+
+            if (inBigMap)
+            {
+                if (now >= confirmDeadline)
+                {
+                    return true;
+                }
+
+                // 模板重新出现后，从当前帧重新计时确认。
+                confirmDeadline ??= now + confirmWindowMs;
                 continue;
             }
 
-            return false;
+            if (recoveryDeadline == 0)
+            {
+                _logger.LogWarning("[GeminiOpen] 多次按 M 入图后大地图疑似被补按关闭，继续等待并重新开图");
+                recoveryDeadline = now + 400;
+            }
+
+            if (now >= recoveryDeadline || Bv.IsInMainUi(ra))
+            {
+                return false;
+            }
+
+            confirmDeadline = null;
         }
     }
 
@@ -2944,19 +2996,29 @@ public sealed class GeminiTpTask : ITpTask
         bool triedMapInUnknownUi = false;
 
         int swallowProbeMs = _delays.SwallowProbeMs;
+        int confirmWindowMs = Math.Clamp(swallowProbeMs, 220, 320);
         int renderWaitMs = _delays.RetryOpenRenderWaitMs + GetExtraBigMapRenderMs(mapName);
         int unknownTryMapDelayMs = _delays.UnknownUiTryMapDelayMs;
         int unknownEscDelayMs = _delays.UnknownUiEscDelayMs;
         double scale = _runtime.SystemInfo.ScaleTo1080PRatio;
 
-        void LogRetryOpenSuccessIfNeeded()
+        async Task<bool> TryConfirmBigMapOpenAsync()
         {
+            if (pressCount >= 2 && !await ConfirmBigMapStaysOpenAfterMultiPressAsync(confirmWindowMs, totalDeadline))
+            {
+                nonMainUiSinceTick = 0;
+                triedMapInUnknownUi = false;
+                return false;
+            }
+
             if (pressCount > 1 || escRecoveryCount > 0)
             {
                 _logger.LogWarning(
                     "[GeminiOpen] 重试开图经 {PressCount} 次按 M（清障 {EscCount} 次，耗时 {Ms:0}ms）后成功进入大地图",
                     pressCount, escRecoveryCount, sw.Elapsed.TotalMilliseconds);
             }
+
+            return true;
         }
 
         while (Environment.TickCount64 < totalDeadline)
@@ -2975,8 +3037,12 @@ public sealed class GeminiTpTask : ITpTask
 
             if (inBigMap)
             {
-                LogRetryOpenSuccessIfNeeded();
-                return;
+                if (await TryConfirmBigMapOpenAsync())
+                {
+                    return;
+                }
+
+                continue;
             }
 
             if (inMainUi)
@@ -3002,8 +3068,12 @@ public sealed class GeminiTpTask : ITpTask
 
                     if (probeBigMap)
                     {
-                        LogRetryOpenSuccessIfNeeded();
-                        return;
+                        if (await TryConfirmBigMapOpenAsync())
+                        {
+                            return;
+                        }
+
+                        break;
                     }
 
                     if (!probeMainUi)
@@ -3031,8 +3101,12 @@ public sealed class GeminiTpTask : ITpTask
 
                         if (waitBigMap)
                         {
-                            LogRetryOpenSuccessIfNeeded();
-                            return;
+                            if (await TryConfirmBigMapOpenAsync())
+                            {
+                                return;
+                            }
+
+                            break;
                         }
 
                         if (waitMainUi)
@@ -3082,8 +3156,12 @@ public sealed class GeminiTpTask : ITpTask
 
                     if (uBigMap)
                     {
-                        LogRetryOpenSuccessIfNeeded();
-                        return;
+                        if (await TryConfirmBigMapOpenAsync())
+                        {
+                            return;
+                        }
+
+                        break;
                     }
 
                     if (uMainUi)
@@ -3114,8 +3192,12 @@ public sealed class GeminiTpTask : ITpTask
 
                 if (checkBigMap)
                 {
-                    LogRetryOpenSuccessIfNeeded();
-                    return;
+                    if (await TryConfirmBigMapOpenAsync())
+                    {
+                        return;
+                    }
+
+                    continue;
                 }
 
                 if (checkMainUi)
@@ -3136,13 +3218,9 @@ public sealed class GeminiTpTask : ITpTask
             }
         }
 
-        using (var raFinal = _runtime.CaptureToRectArea())
+        if (IsCurrentlyInBigMapUi() && await TryConfirmBigMapOpenAsync())
         {
-            if (IsInBigMapUiViaAssets(raFinal))
-            {
-                LogRetryOpenSuccessIfNeeded();
-                return;
-            }
+            return;
         }
 
         _logger.LogWarning(
