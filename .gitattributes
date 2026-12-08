@@ -1,0 +1,5 @@
+# 图片与安装包按二进制处理
+*.png binary
+*.jpg binary
+*.zip binary
+*.nupkg binary

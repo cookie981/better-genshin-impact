@@ -16,16 +16,17 @@ using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Common.Exceptions;
 using BetterGenshinImpact.GameTask.Common.Map.Maps;
 using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
+using BetterGenshinImpact.GameTask.I18n;
 using BetterGenshinImpact.GameTask.Model.Area;
 using BetterGenshinImpact.GameTask.QuickTeleport.Assets;
 using BetterGenshinImpact.GameTask.Runtime;
 using BetterGenshinImpact.Helpers;
 using BetterGenshinImpact.Helpers.Extensions;
 using Fischless.GameCapture;
-using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -82,7 +83,20 @@ internal sealed class ExperimentalTpTask : ITpTask
 
     private readonly CancellationToken ct;
     private readonly CultureInfo cultureInfo;
-    private readonly IStringLocalizer stringLocalizer;
+
+    // 区域名（简体中文）对应的游戏文本标识，与主程序 TpTask 相同
+    private static readonly FrozenDictionary<string, string> AreaNameGameTextKeys = new Dictionary<string, string>
+    {
+        ["蒙德"] = GameTextKeys.Map.Area.Mondstadt,
+        ["璃月"] = GameTextKeys.Map.Area.Liyue,
+        ["稻妻"] = GameTextKeys.Map.Area.Inazuma,
+        ["须弥"] = GameTextKeys.Map.Area.Sumeru,
+        ["枫丹"] = GameTextKeys.Map.Area.Fontaine,
+        ["纳塔"] = GameTextKeys.Map.Area.Natlan,
+        ["挪德卡莱"] = GameTextKeys.Map.Area.NodKrai,
+        ["至冬"] = GameTextKeys.Map.Area.Snezhnaya,
+        ["尘歌壶"] = GameTextKeys.Map.Area.SereniteaPot,
+    }.ToFrozenDictionary();
 
     private const double DefaultDisplayTpPointZoomLevel = 4.4; // 传送点显示时的默认地图比例
     private const double MoonCanonDisplayTpPointZoomLevel = 3.0;
@@ -323,7 +337,6 @@ internal sealed class ExperimentalTpTask : ITpTask
         _assets = QuickTeleportAssets.Get(_captureRect.Width, _captureRect.Height);
         TpTaskParam param = new TpTaskParam();
         this.cultureInfo = param.GameCultureInfo;
-        this.stringLocalizer = param.StringLocalizer;
         // 实验模式固定开启：拖动、缩放和页面状态机随实例创建
         _experimentalDragController = new MapDragger(runtime, _tpConfig, parameters, Logger, ct);
         _experimentalDrag = CreateExperimentalDragDelegate(_experimentalDragController);
@@ -2947,9 +2960,19 @@ internal sealed class ExperimentalTpTask : ITpTask
         InvalidateExperimentalMapRecognitionCache();
     }
 
+    /// <summary>
+    /// 区域名在当前游戏语言下的文字；没有对应的游戏文本时返回原名
+    /// </summary>
+    private string GetAreaGameText(string areaName)
+    {
+        return AreaNameGameTextKeys.TryGetValue(areaName, out var key)
+            ? GameTextService.Instance.Get(key, this.cultureInfo.Name)
+            : areaName;
+    }
+
     internal async Task<bool> TrySelectExperimentalArea(string areaName)
     {
-        var minCountryLocalized = this.stringLocalizer.WithCultureGet(this.cultureInfo, areaName);
+        var minCountryLocalized = GetAreaGameText(areaName);
         // PR 模板是简体中文文字。其它语言直接走本地化 OCR，避免每轮先做无效模板匹配。
         var canUseSwitchAreaTemplate = string.Equals(minCountryLocalized, areaName, StringComparison.Ordinal);
         var candidatesText = "";

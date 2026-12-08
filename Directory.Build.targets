@@ -42,9 +42,14 @@
 	<!--
 		收集插件目录中的文件：
 		- 工程用 BgiPaddleOcrModel 声明模型目录，用 BgiPaddleOcrFile 声明单个模型文件；
-		- 工程用 BgiPluginContent 声明自带的资源文件（路径相对工程目录），按同样的相对路径放进插件目录。
+		- 工程用 BgiPluginContent 声明自带的资源文件（路径相对工程目录），按同样的相对路径放进插件目录；
+		- store\<插件标识>\ 下有 icon.png、cover.png 时放进插件目录根，供 BetterGI 的“已安装”离线显示。
 	-->
 	<Target Name="BgiCollectPluginFiles" Condition="'$(BgiPluginId)' != ''">
+		<PropertyGroup>
+			<_BgiStoreIcon>$(BgiStoreDir)$(BgiPluginId)\icon.png</_BgiStoreIcon>
+			<_BgiStoreCover>$(BgiStoreDir)$(BgiPluginId)\cover.png</_BgiStoreCover>
+		</PropertyGroup>
 		<Error Condition="'@(BgiPaddleOcrModel)' != '' And '$(PkgBetterGI_Assets_Model)' == ''" Text="没有找到 BetterGI.Assets.Model 包，请先还原。" />
 		<Error Condition="'@(BgiPaddleOcrModel)' != '' And !Exists('$(BgiModelSource)%(BgiPaddleOcrModel.Identity)')"
 		       Text="资源包中没有模型目录 %(BgiPaddleOcrModel.Identity)。" />
@@ -63,6 +68,8 @@
 			               PluginPath="Models\PaddleOCR\%(_BgiExtraFile.RelativePath)" />
 			<BgiPluginFile Include="@(BgiPluginContent->'%(FullPath)')"
 			               PluginPath="%(BgiPluginContent.Identity)" />
+			<BgiPluginFile Include="$(_BgiStoreIcon)" PluginPath="icon.png" Condition="Exists('$(_BgiStoreIcon)')" />
+			<BgiPluginFile Include="$(_BgiStoreCover)" PluginPath="cover.png" Condition="Exists('$(_BgiStoreCover)')" />
 			<BgiPluginFile Include="$(TargetPath)" PluginPath="$(TargetFileName)" />
 			<BgiPluginFile Include="$(TargetDir)$(TargetName).pdb"
 			               PluginPath="$(TargetName).pdb"
@@ -99,6 +106,9 @@
 			<_BgiManifestLine Include="&quot;sdk_version&quot;: &quot;$(BgiSdkVersion)&quot;," />
 			<_BgiManifestLine Include="&quot;max_host_version&quot;: &quot;&quot;," />
 			<_BgiManifestLine Include="&quot;package_id&quot;: &quot;$(PackageId)&quot;," />
+			<!-- 图标与封面来自 store\<插件标识>\，没有时不写 -->
+			<_BgiManifestLine Include="&quot;icon&quot;: &quot;icon.png&quot;," Condition="Exists('$(_BgiStoreIcon)')" />
+			<_BgiManifestLine Include="&quot;cover&quot;: &quot;cover.png&quot;," Condition="Exists('$(_BgiStoreCover)')" />
 			<_BgiManifestLine Include="&quot;homepage&quot;: &quot;$(PackageProjectUrl)&quot;" />
 			<_BgiManifestLine Include="}" />
 		</ItemGroup>

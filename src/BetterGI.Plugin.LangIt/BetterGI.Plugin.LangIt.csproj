@@ -3,16 +3,17 @@
 	<PropertyGroup>
 		<!-- 插件标识与名称，写入 plugin.json -->
 		<BgiPluginId>lang_it</BgiPluginId>
-		<BgiPluginName>界面语言：意大利语</BgiPluginName>
-		<Version>1.0.0</Version>
-		<Description>为 BetterGI 界面提供意大利语（Italiano）。</Description>
+		<BgiPluginName>语言：意大利语</BgiPluginName>
+		<Version>1.1.0</Version>
+		<Description>为 BetterGI 提供意大利语（Italiano）界面，以及意大利语游戏客户端的识别文本。</Description>
 		<!-- 不使用 OCR 插件的共享源码 -->
 		<BgiIncludeSharedSource>false</BgiIncludeSharedSource>
 	</PropertyGroup>
 
-	<!-- 语言文件，按相对路径放进插件目录 -->
+	<!-- 语言文件，按相对路径放进插件目录：I18n 为界面语言，GameText 为游戏语言 -->
 	<ItemGroup>
 		<BgiPluginContent Include="I18n\it.json" />
+		<BgiPluginContent Include="GameText\it.json" />
 	</ItemGroup>
 
 </Project>

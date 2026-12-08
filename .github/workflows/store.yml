@@ -1,0 +1,188 @@
+# 插件商店：构建全部插件，生成商店索引 store.json。
+#
+# - 推送到 main、提交 PR 时：只构建并生成索引预览（上传为 store-index 构建产物），不发布任何内容；
+# - 在 main 上手动运行并勾选“发布”时：插件的当前版本不在商店中的，zip 上传到 GitHub 与 CNB 的 Release，
+#   nupkg 推送到 nuget.org，再把新索引推到 store 分支（GitHub、CNB 各一份）。BetterGI 的官方商店源读取这个分支。
+#
+# 需要的配置（仓库 Settings → Secrets and variables → Actions）：
+# - Secret NUGET_API_KEY：nuget.org 的 API Key，没有时不推送 NuGet 包，索引中只有 zip 来源；
+# - Secret CNB_TOKEN：CNB 访问令牌（需要仓库读写与 Release 权限），没有时安装包和索引只发布到 GitHub；
+# - Variable BGI_HOST_REF：编译插件使用的主程序分支，不设置时见下面的 HOST_REF。
+#
+# 索引格式与生成规则见主程序仓库 Docs/design/plugin-store.md 第 3 节，脚本见 tools/store/store_index.py。
+
+name: 插件商店
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'store/**'
+      - 'tools/store/**'
+      - 'Directory.Build.*'
+      - 'bettergi-plugins.sln'
+      - '.github/workflows/store.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'store/**'
+      - 'tools/store/**'
+      - 'Directory.Build.*'
+      - 'bettergi-plugins.sln'
+      - '.github/workflows/store.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: '发布：上传新版本的安装包、推送 NuGet 包并更新 store 分支（只能在 main 上发布）'
+        type: boolean
+        default: false
+      host_ref:
+        description: '编译插件使用的主程序分支或标签（留空时用仓库变量 BGI_HOST_REF）'
+        type: string
+        default: ''
+
+# 发布同一时间只运行一个，避免两次发布同时改 store 分支
+concurrency:
+  group: store-${{ github.event_name == 'workflow_dispatch' && inputs.publish && 'publish' || github.ref }}
+  cancel-in-progress: false
+
+env:
+  # 插件 SDK 目前在主程序的 refactor/20260930 分支上，合入 main 后改为 main（或设置仓库变量 BGI_HOST_REF）
+  HOST_REF: ${{ inputs.host_ref || vars.BGI_HOST_REF || 'refactor/20260930' }}
+  # CNB 上的插件仓库：Release 与 store 分支的副本
+  CNB_REPO: bettergi/bettergi-plugins
+
+jobs:
+  build:
+    name: 构建插件
+    runs-on: windows-latest
+    steps:
+      # 插件引用主程序工程编译，两个仓库并列放置（与本地开发的目录结构相同）
+      - uses: actions/checkout@v4
+        with:
+          path: bettergi-plugins
+      - uses: actions/checkout@v4
+        with:
+          repository: babalae/better-genshin-impact
+          ref: ${{ env.HOST_REF }}
+          path: better-genshin-impact
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.x
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('better-genshin-impact/**/*.csproj', 'bettergi-plugins/**/*.csproj', 'bettergi-plugins/Directory.Build.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: 构建与打包
+        working-directory: bettergi-plugins
+        shell: pwsh
+        run: |
+          dotnet build bettergi-plugins.sln -c Release -p:BgiCopyToHost=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 打包使用上一步的构建结果，zip 与 nupkg 来自同一份插件目录
+          foreach ($project in Get-ChildItem src -Recurse -Filter 'BetterGI.Plugin.*.csproj') {
+            dotnet pack $project.FullName -c Release --no-build -p:BgiCopyToHost=false
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugins
+          path: |
+            bettergi-plugins/artifacts/*.zip
+            bettergi-plugins/artifacts/*.nupkg
+            bettergi-plugins/artifacts/plugins/*/plugin.json
+          if-no-files-found: error
+
+  index:
+    name: 生成商店索引
+    needs: build
+    runs-on: ubuntu-latest
+    # 首次发布时要等 nuget.org 校验全部新包
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' }}
+    steps:
+      - name: 检查发布分支
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::只能在 main 分支上发布，当前为 ${GITHUB_REF}"
+          exit 1
+
+      # 完整历史：发布时要把 Release 标签对应的提交推到 CNB
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugins
+          path: artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        if: env.PUBLISH == 'true'
+        with:
+          dotnet-version: 10.x
+      - run: pip install -r tools/store/requirements.txt
+
+      # store 分支作为工作目录取出；还没有时新建一个空的孤立分支
+      - name: 取出 store 分支
+        run: |
+          if git ls-remote --exit-code --heads origin store > /dev/null; then
+            git worktree add -B store store-branch origin/store
+          else
+            git worktree add --detach store-branch
+            git -C store-branch checkout --orphan store
+            git -C store-branch rm -rf --quiet .
+          fi
+
+      - name: 生成索引
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          args=(--artifacts artifacts --previous store-branch/store.json --output store-branch --commit "$GITHUB_SHA")
+          if [ -n "$CNB_TOKEN" ]; then
+            args+=(--cnb-repo "$CNB_REPO")
+          else
+            args+=(--cnb-repo "")
+            if [ "$PUBLISH" = "true" ]; then echo "::warning::没有配置 CNB_TOKEN，安装包和索引只发布到 GitHub"; fi
+          fi
+          if [ "$PUBLISH" = "true" ]; then
+            args+=(--publish)
+          fi
+          python tools/store/store_index.py "${args[@]}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: store-index
+          path: |
+            store-branch
+            !store-branch/.git
+
+      - name: 推送 store 分支
+        if: env.PUBLISH == 'true'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          cd store-branch
+          git add -A
+          if git diff --cached --quiet; then
+            echo "索引没有变化"
+          else
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --quiet -m "更新插件商店索引（${GITHUB_SHA::7}）"
+          fi
+          git push origin store
+          # CNB 上的 store 分支是 GitHub 的副本，直接覆盖
+          if [ -n "$CNB_TOKEN" ]; then
+            git push --force "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO}.git" store:store
+          fi

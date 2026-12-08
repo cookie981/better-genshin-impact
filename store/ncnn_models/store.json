@@ -1,0 +1,6 @@
+{
+  "summary": "ncnn 推理后端所需的检测、识别与 YOLO 模型，安装后由主程序直接读取。",
+  "categories": [
+    "resource"
+  ]
+}

@@ -21,8 +21,10 @@
 		<BgiCopyToHost Condition="'$(BgiCopyToHost)' == ''">true</BgiCopyToHost>
 		<BgiHostOutputDir>$(BetterGIRepoDir)BetterGenshinImpact\bin\x64\$(Configuration)\net10.0-windows10.0.22621.0\</BgiHostOutputDir>
 
-		<!-- 构建产物：artifacts\plugins\<插件标识>\ 为插件目录，artifacts\<插件标识>-<版本>.zip 为安装包 -->
-		<BgiArtifactsDir>$(MSBuildThisFileDirectory)artifacts\</BgiArtifactsDir>
+		<!-- 构建产物：artifacts\plugins\<插件标识>\ 为插件目录，artifacts\<插件标识>-<版本>.zip 为安装包；可用 -p:BgiArtifactsDir=<目录>\ 改到别处 -->
+		<BgiArtifactsDir Condition="'$(BgiArtifactsDir)' == ''">$(MSBuildThisFileDirectory)artifacts\</BgiArtifactsDir>
+		<!-- 插件商店信息：store\<插件标识>\ 下的 icon.png、cover.png 会放进插件目录并写入 plugin.json -->
+		<BgiStoreDir>$(MSBuildThisFileDirectory)store\</BgiStoreDir>
 
 		<!-- PaddleOCR 模型来自 BetterGI.Assets.Model 包，与主程序使用同一版本 -->
 		<BgiAssetsModelVersion>1.0.41</BgiAssetsModelVersion>
