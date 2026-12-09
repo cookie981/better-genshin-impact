@@ -82,7 +82,8 @@ internal sealed class MapZoomExecutor
         Func<double> measureZoom,
         TeleportProbeSession? probe = null,
         bool moveCursorToCenterAfter = true,
-        double? maxAllowedZoom = null)
+        double? maxAllowedZoom = null,
+        bool isUndergroundDarkened = false)
     {
         _ct.ThrowIfCancellationRequested();
         targetZoom = Math.Clamp(targetZoom, 1.0d, 6.0d);
@@ -118,10 +119,10 @@ internal sealed class MapZoomExecutor
             }
 
             _logger.LogDebug("[GeminiZoom] 滚轮未完全到位({Cur:0.00}→{Target:0.00})，回退滑块补齐", afterWheel, targetZoom);
-            return await AdjustBySliderAsync(afterWheel, targetZoom, probe, moveCursorToCenterAfter, maxAllowedZoom);
+            return await AdjustBySliderAsync(afterWheel, targetZoom, probe, moveCursorToCenterAfter, maxAllowedZoom, isUndergroundDarkened);
         }
 
-        return await AdjustBySliderAsync(currentZoom, targetZoom, probe, moveCursorToCenterAfter, maxAllowedZoom);
+        return await AdjustBySliderAsync(currentZoom, targetZoom, probe, moveCursorToCenterAfter, maxAllowedZoom, isUndergroundDarkened);
     }
 
     private async Task<double> AdjustByWheelAsync(
@@ -174,7 +175,8 @@ internal sealed class MapZoomExecutor
         double targetZoom,
         TeleportProbeSession? probe = null,
         bool moveCursorToCenterAfter = true,
-        double? maxAllowedZoom = null)
+        double? maxAllowedZoom = null,
+        bool isUndergroundDarkened = false)
     {
         if (currentZoom is not (>= 1.0d and <= 6.0d))
         {
@@ -191,7 +193,7 @@ internal sealed class MapZoomExecutor
         double zoomDelta = Math.Abs(currentZoom - targetZoom);
         var sampleBefore = new Vec3b[MapDragExecutor.MapSamplePointCount];
         bool hasSampleBefore = TryCaptureSliderCanvasSamples(sampleBefore);
-        bool sampleIsFlat = hasSampleBefore && MapDragExecutor.IsMapSampleFlat(sampleBefore);
+        bool sampleIsFlat = hasSampleBefore && MapDragExecutor.IsMapSampleFlat(sampleBefore, MapDragExecutor.MapSampleThreshold(10, isUndergroundDarkened));
         int opDelay = _delays.OperationStepDelayMs;
 
         MoveTo1080P(SliderDragX1080, initialY);
@@ -218,7 +220,7 @@ internal sealed class MapZoomExecutor
         double targetTolerance = Math.Max(_tpConfig.PrecisionThreshold, 0.15d);
         var (settled, sampledZoom) = await WaitSliderCanvasSettleAsync(
             hasSampleBefore ? sampleBefore : null, sampleIsFlat, zoomDelta, targetZoom,
-            maxAllowedZoom, cursorOnSlider: !moveCursorToCenterAfter);
+            maxAllowedZoom, cursorOnSlider: !moveCursorToCenterAfter, isUndergroundDarkened: isUndergroundDarkened);
         if (!settled || sampledZoom is not double afterZoom)
         {
             // 超时边缘补采一帧，避免画布刚好晚几毫秒完成渲染时把已到位的结果误判成失败重试。
@@ -252,8 +254,9 @@ internal sealed class MapZoomExecutor
 
     private async Task<(bool Settled, double? Zoom)> WaitSliderCanvasSettleAsync(
         Vec3b[]? sampleBefore, bool sampleIsFlat, double zoomDelta, double targetZoom,
-        double? maxAllowedZoom, bool cursorOnSlider)
+        double? maxAllowedZoom, bool cursorOnSlider, bool isUndergroundDarkened)
     {
+        int sampleThreshold = MapDragExecutor.MapSampleThreshold(3, isUndergroundDarkened);
         var curSamples = new Vec3b[MapDragExecutor.MapSamplePointCount];
         var prevSamples = new Vec3b[MapDragExecutor.MapSamplePointCount];
         bool needsMotion = sampleBefore is not null && !sampleIsFlat && zoomDelta >= 0.25d;
@@ -281,7 +284,7 @@ internal sealed class MapZoomExecutor
                 {
                     if (!motionSeen)
                     {
-                        bool canvasMoved = MapDragExecutor.CountCloseMapSamples(curSamples, sampleBefore!, maxChannelDiff: 3) <= 9;
+                        bool canvasMoved = MapDragExecutor.CountCloseMapSamples(curSamples, sampleBefore!, sampleThreshold) <= 9;
                         if (!canvasMoved && Stopwatch.GetElapsedTime(startTick).TotalMilliseconds >= 60)
                         {
                             double? earlyZoom = _measureFrameZoom(frame);
@@ -302,7 +305,7 @@ internal sealed class MapZoomExecutor
                     if (motionSeen)
                     {
                         // 相邻帧至少 10 点一致，允许少量地名或图标渐显。
-                        if (hasPrev && MapDragExecutor.CountCloseMapSamples(curSamples, prevSamples, maxChannelDiff: 3) >= 10)
+                        if (hasPrev && MapDragExecutor.CountCloseMapSamples(curSamples, prevSamples, sampleThreshold) >= 10)
                         {
                             hits++;
                         }

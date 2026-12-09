@@ -162,7 +162,8 @@ internal sealed class MapDragExecutor
         bool canDeadReckon = false,
         bool preferRectOnEnd = false,
         DynamicBigMapOcclusions? currentOcclusions = null,
-        Func<Point2f, DynamicBigMapOcclusions, bool>? canSkipLocateBeforePostZoom = null)
+        Func<Point2f, DynamicBigMapOcclusions, bool>? canSkipLocateBeforePostZoom = null,
+        bool isUndergroundDarkened = false)
     {
         bool isTeyvatMap = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
         double effectiveZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
@@ -252,6 +253,8 @@ internal sealed class MapDragExecutor
         Vec3b[] sampleMid = new Vec3b[MapSamplePointCount];
         bool hasSample = false;
         bool sampleIsFlat = false;
+        int motionThreshold = MapSampleThreshold(3, isUndergroundDarkened);
+        int settleThreshold = MapSampleThreshold(2, isUndergroundDarkened);
 
         try
         {
@@ -262,7 +265,7 @@ internal sealed class MapDragExecutor
             using (var snapBefore = _runtime.CaptureToRectArea())
             {
                 hasSample = TryCaptureCentralMapSamples(snapBefore.SrcMat, sampleBefore);
-                sampleIsFlat = hasSample && IsMapSampleFlat(sampleBefore);
+                sampleIsFlat = hasSample && IsMapSampleFlat(sampleBefore, MapSampleThreshold(10, isUndergroundDarkened));
             }
 
             double[] stepWeights = GenerateCosineStepWeights(steps);
@@ -289,7 +292,7 @@ internal sealed class MapDragExecutor
                     midChecked = true;
                     using var snapMid = _runtime.CaptureToRectArea();
                     if (TryCaptureCentralMapSamples(snapMid.SrcMat, sampleMid)
-                        && AreMapSamplesClose(sampleMid, sampleBefore, maxChannelDiff: 2))
+                        && AreMapSamplesClose(sampleMid, sampleBefore, settleThreshold))
                     {
                         using var scaleBtn = snapMid.Find(_assets.MapScaleButtonRo);
                         using var escBtn = snapMid.Find(_assets.MapCloseButtonWhiteRo);
@@ -334,7 +337,8 @@ internal sealed class MapDragExecutor
                     expectMotion: rawExpectedWorldDist > 180 && !sampleIsFlat,
                     minSettleMs: dragMinSettleMs,
                     stableTimeoutMs: dragStableTimeoutMs,
-                    settledSamplesOut: settledSamples);
+                    settledSamplesOut: settledSamples,
+                    isUndergroundDarkened: isUndergroundDarkened);
 
                 using var stableFrame = settledFrame;
                 if (settleStatus == DragSettleStatus.NoMotion)
@@ -345,8 +349,8 @@ internal sealed class MapDragExecutor
                 else
                 {
                     if (canSkipLocateBeforePostZoom is not null && stableFrame is not null
-                        && ShouldSkipPostZoomLocate(settleStatus, hasSample && DidMapMoveBetweenSamples(sampleBefore, settledSamples),
-                            sampleIsFlat || IsMapSampleFlat(settledSamples), predictedTargetIsSafe: true)
+                        && ShouldSkipPostZoomLocate(settleStatus, hasSample && DidMapMoveBetweenSamples(sampleBefore, settledSamples, motionThreshold),
+                            sampleIsFlat || IsMapSampleFlat(settledSamples, MapSampleThreshold(10, isUndergroundDarkened)), predictedTargetIsSafe: true)
                         && IsClearDragLanding(stableFrame))
                     {
                         var occlusions = BigMapDynamicOcclusionDetector.DetectFrame(stableFrame.SrcMat);
@@ -384,7 +388,8 @@ internal sealed class MapDragExecutor
                         requestRect,
                         stableFrame);
 
-                    if (!locateResult.UsedDeadReckon && hasSettledSamples && !sampleIsFlat)
+                    if ((!isUndergroundDarkened || locateResult.Found)
+                        && !locateResult.UsedDeadReckon && hasSettledSamples && !sampleIsFlat)
                     {
                         Vec3b[] postLocateSamples = sampleMid;
                         bool mapMoved = false;
@@ -392,7 +397,7 @@ internal sealed class MapDragExecutor
                         {
                             using var snapAfterLocate = _runtime.CaptureToRectArea();
                             mapMoved = TryCaptureCentralMapSamples(snapAfterLocate.SrcMat, postLocateSamples)
-                                       && DidMapMoveBetweenSamples(settledSamples, postLocateSamples);
+                                       && DidMapMoveBetweenSamples(settledSamples, postLocateSamples, motionThreshold);
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
                         {
@@ -403,14 +408,15 @@ internal sealed class MapDragExecutor
                         {
                             _logger.LogDebug(
                                 "[GeminiDrag] 定位期间画布仍在移动(close={Close}/12)，等待彻底停稳后重定位",
-                                CountCloseMapSamples(settledSamples, postLocateSamples, maxChannelDiff: 3));
+                                CountCloseMapSamples(settledSamples, postLocateSamples, motionThreshold));
                             var (_, retryFrame, _) = await WaitDragSettleAsync(
                                 sampleBefore: null,
                                 expectMotion: false,
                                 minSettleMs: _delays.DragMinSettleShortMs,
                                 stableTimeoutMs: dragStableTimeoutMs,
                                 settledSamplesOut: settledSamples,
-                                initialPrevSamples: postLocateSamples);
+                                initialPrevSamples: postLocateSamples,
+                                isUndergroundDarkened: isUndergroundDarkened);
                             using var stableRetryFrame = retryFrame;
                             locateResult = locateCenterWithPrior(
                                 mapName,
@@ -718,6 +724,10 @@ internal sealed class MapDragExecutor
         return true;
     }
 
+    // 暗化后的色差约为地表的三分之一，至少容许一档量化误差。
+    internal static int MapSampleThreshold(int groundThreshold, bool isUndergroundDarkened)
+        => isUndergroundDarkened ? Math.Max(1, (int)(groundThreshold / UndergroundMapPositioning.BrightenGain)) : groundThreshold;
+
     internal static bool IsMapSampleFlat(ReadOnlySpan<Vec3b> samples, int maxRange = 10)
     {
         if (samples.Length < MapSamplePointCount)
@@ -782,8 +792,11 @@ internal sealed class MapDragExecutor
         int minSettleMs,
         int stableTimeoutMs,
         Vec3b[] settledSamplesOut,
-        Vec3b[]? initialPrevSamples = null)
+        Vec3b[]? initialPrevSamples = null,
+        bool isUndergroundDarkened = false)
     {
+        int motionThreshold = MapSampleThreshold(3, isUndergroundDarkened);
+        int settleThreshold = MapSampleThreshold(2, isUndergroundDarkened);
         long lastMotionTick = Stopwatch.GetTimestamp();
         var curSamples = new Vec3b[MapSamplePointCount];
         var prevSamples = new Vec3b[MapSamplePointCount];
@@ -806,7 +819,7 @@ internal sealed class MapDragExecutor
                 {
                     using var ra = _runtime.CaptureToRectArea();
                     if (TryCaptureCentralMapSamples(ra.SrcMat, curSamples)
-                        && !AreMapSamplesClose(curSamples, sampleBefore, maxChannelDiff: 3))
+                        && !AreMapSamplesClose(curSamples, sampleBefore, motionThreshold))
                     {
                         lastMotionTick = Stopwatch.GetTimestamp();
                         Array.Copy(curSamples, prevSamples, MapSamplePointCount);
@@ -850,7 +863,7 @@ internal sealed class MapDragExecutor
                 using var scaleBtn = ra.Find(_assets.MapScaleButtonRo);
                 if (scaleBtn.IsExist() && TryCaptureCentralMapSamples(ra.SrcMat, curSamples))
                 {
-                    if (hasPrev && AreMapSamplesClose(curSamples, prevSamples, maxChannelDiff: 2))
+                    if (hasPrev && AreMapSamplesClose(curSamples, prevSamples, settleThreshold))
                     {
                         if (++hits >= requiredHits
                             && Stopwatch.GetElapsedTime(lastMotionTick).TotalMilliseconds >= minSettleMs)
