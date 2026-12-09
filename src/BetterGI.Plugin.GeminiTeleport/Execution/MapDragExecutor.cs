@@ -26,7 +26,8 @@ internal readonly record struct DragLocateResult(
     Point2f Center,
     bool UsedDeadReckon,
     Rect VerifiedRect = default,
-    DynamicBigMapOcclusions? Occlusions = null);
+    DynamicBigMapOcclusions? Occlusions = null,
+    bool UsedWarm = false);
 
 internal sealed record DragStepOutcome(
     bool Succeeded,

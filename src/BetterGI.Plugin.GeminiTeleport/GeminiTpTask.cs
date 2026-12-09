@@ -250,6 +250,11 @@ public sealed class GeminiTpTask : ITpTask
         var diagnostics = new BigMapOpenDiagnostics();
         Task<MiniMapLocateResult?>? preOpenTask = null;
         string probeMapName = string.IsNullOrWhiteSpace(mapName) ? MapTypes.Teyvat.ToString() : mapName;
+        if (probeMapName == nameof(MapTypes.Teyvat))
+        {
+            WarmUpTeyvatFlann();
+        }
+
         if (capturePreOpenMiniMap)
         {
             _preOpenMiniMapResult = null;
@@ -661,6 +666,11 @@ public sealed class GeminiTpTask : ITpTask
                 retryTimes,
                 singleClickMaxZoom);
             bool isTeyvat = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
+            if (isTeyvat)
+            {
+                WarmUpTeyvatFlann();
+            }
+
             // 空之神殿底图配准有偏移，几何直点只信任实测切区中心。
             bool isTempleOfSpace = string.Equals(mapName, nameof(MapTypes.TempleOfSpace), StringComparison.Ordinal);
             AreaSwitchResult? lastAreaSwitch = null;
@@ -941,7 +951,7 @@ public sealed class GeminiTpTask : ITpTask
                 currentCenter = undergroundLocation.Center;
                 verifiedBigMapRect = undergroundLocation.VerifiedRect;
                 centerTrustedForGeomClick = true;
-                probe.SetPositionInfo(undergroundAreaSource);
+                probe.SetPositionInfo(undergroundLocation.UsedWarm ? "L2_UndergroundBrighten_WarmFull" : undergroundAreaSource);
                 if (!alreadyInBigMap)
                 {
                     knownPlayerWorldPos = currentCenter;
@@ -2250,8 +2260,45 @@ public sealed class GeminiTpTask : ITpTask
 
         (Point2f Center, Rect? VerifiedRect, string Source)? TryLocateStandard(double zoomForLocal)
         {
-            // L2a：新鲜导航先验（<= 5000ms）作局部搜索
             var scene = MapManager.GetMap(mapName, _mapMatchingMethod);
+            if (mapName == nameof(MapTypes.Teyvat) && scene is SceneBaseMap teyvat && TeyvatFlannIndexCache.IsReadyFor(teyvat))
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    using var frame = _runtime.CaptureToRectArea();
+                    using var scaleBtn = frame.Find(_assets.MapScaleButtonRo);
+                    if (scaleBtn.IsExist())
+                    {
+                        updateOcclusions?.Invoke(BigMapDynamicOcclusionDetector.DetectFrame(frame.SrcMat));
+                        using var queries = new BigMapRegionMatcher.SiftQueryCache(frame.CacheGreyMat);
+                        if (BigMapRegionMatcher.TryTeyvatWarmPosition(teyvat, queries, includeRect: true, out var warm))
+                        {
+                            var center = ConvertFullPosition(mapName, zoomForLocal, teyvat, frame, warm, out var rect);
+                            if (center is Point2f hit && rect.HasValue)
+                            {
+                                trace.Add($"WarmFull:hit({sw.ElapsedMilliseconds}ms)");
+                                return (hit, rect, "L2_BigMapWarmFull");
+                            }
+
+                            trace.Add($"WarmFull:miss({sw.ElapsedMilliseconds}ms)");
+                            return TryLocatePriors(zoomForLocal, scene, frame, queries) ?? TryFull(zoomForLocal);
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
+                {
+                    trace.Add($"WarmFull:miss(exception,{sw.ElapsedMilliseconds}ms)");
+                }
+            }
+
+            return TryLocatePriors(zoomForLocal, scene) ?? TryFull(zoomForLocal);
+        }
+
+        (Point2f Center, Rect? VerifiedRect, string Source)? TryLocatePriors(
+            double zoomForLocal, ISceneMap scene, ImageRegion? frame = null, BigMapRegionMatcher.SiftQueryCache? queries = null)
+        {
+            // L2a：新鲜导航先验（<= 5000ms）作局部搜索
             if (!skipNavPrior
                 && NavigationPositionCache.TryGetNavImagePrior(5_000, out var navImg, out _)
                 && scene is SceneBaseMap sbNav)
@@ -2261,7 +2308,7 @@ public sealed class GeminiTpTask : ITpTask
                 {
                     var sw = Stopwatch.StartNew();
                     var pNav = TryLocateCenterLocal(mapName, gpNav, radiusGenshin: 250, zoomForLocal, out var navRect, out string navReason,
-                        updateOcclusions: updateOcclusions);
+                        updateOcclusions: updateOcclusions, frame: frame, queryCache: queries);
                     if (pNav is Point2f hitNav)
                     {
                         trace.Add($"NavPrior:hit({sw.ElapsedMilliseconds}ms)");
@@ -2277,7 +2324,7 @@ public sealed class GeminiTpTask : ITpTask
             {
                 var sw = Stopwatch.StartNew();
                 if (TryLocateCenterLocal(mapName, areaCenter, areaPriorRadius, zoomForLocal, out var areaRect, out string areaReason,
-                        updateOcclusions: updateOcclusions) is Point2f hitArea)
+                        updateOcclusions: updateOcclusions, frame: frame, queryCache: queries, allowOneNnFallback: frame is not null) is Point2f hitArea)
                 {
                     trace.Add($"AreaPrior(r={areaPriorRadius:0}):hit({sw.ElapsedMilliseconds}ms)");
                     return (hitArea, areaRect, "L2_BigMapLocal_AreaPrior");
@@ -2294,7 +2341,7 @@ public sealed class GeminiTpTask : ITpTask
             var swTarget = Stopwatch.StartNew();
             var pTarget = TryLocateCenterLocal(
                 mapName, new Point2f((float)targetX, (float)targetY), radiusGenshin: 500, zoomForLocal, out var targetRect, out string targetReason,
-                updateOcclusions: updateOcclusions);
+                updateOcclusions: updateOcclusions, frame: frame, queryCache: queries, allowOneNnFallback: frame is not null);
             if (pTarget is Point2f hitTarget)
             {
                 trace.Add($"Target(r=500):hit({swTarget.ElapsedMilliseconds}ms)");
@@ -2302,17 +2349,22 @@ public sealed class GeminiTpTask : ITpTask
             }
 
             trace.Add($"Target(r=500):miss({targetReason},{swTarget.ElapsedMilliseconds}ms)");
+            return null;
+        }
 
-            // L3：全图盲搜
+        (Point2f Center, Rect? VerifiedRect, string Source)? TryFull(double zoomForLocal)
+        {
+            // 局部先验均失败后，用新一帧全图盲搜。
             var swFull = Stopwatch.StartNew();
-            var full = TryLocateCenterFull(mapName, zoomForLocal, out var fullRect, updateOcclusions: updateOcclusions);
+            var full = TryLocateCenterFullCore(mapName, zoomForLocal, out var fullRect, out bool usedWarm, true, updateOcclusions);
+            string step = usedWarm ? "WarmFull" : "Full";
             if (full is Point2f hitFull)
             {
-                trace.Add($"Full:hit({swFull.ElapsedMilliseconds}ms)");
-                return (hitFull, fullRect, "L3_BigMapFull");
+                trace.Add($"{step}:hit({swFull.ElapsedMilliseconds}ms)");
+                return (hitFull, fullRect, usedWarm ? "L2_BigMapWarmFull" : "L3_BigMapFull");
             }
 
-            trace.Add($"Full:miss({swFull.ElapsedMilliseconds}ms)");
+            trace.Add($"{step}:miss({swFull.ElapsedMilliseconds}ms)");
             return null;
         }
 
@@ -2414,9 +2466,12 @@ public sealed class GeminiTpTask : ITpTask
         {
             if (MapManager.GetMap(nameof(MapTypes.Teyvat), _mapMatchingMethod) is SceneBaseMap scene)
             {
-                var (viewport, match) = BigMapRegionMatcher.TryMatchTeyvatUndergroundRectInRange(
+                var (viewport, match, usedWarm, warmRejection) = BigMapRegionMatcher.TryMatchTeyvatUndergroundRectInRange(
                     scene, frame, prior, radius, zoom, _effectiveMapScaleFactor, isOpeningFrame);
                 double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                string matchSource = usedWarm ? "warm_full" : "area_prior";
+                string positionSource = usedWarm && source == "L2_UndergroundBrighten_AreaPrior"
+                    ? "L2_UndergroundBrighten_WarmFull" : source;
                 if (match.Rejection is null)
                 {
                     const int scale = TeyvatMap.BigMap256ScaleTo2048;
@@ -2426,13 +2481,13 @@ public sealed class GeminiTpTask : ITpTask
                     int width = (int)Math.Round(viewport.Width * worldPerFeature);
                     int height = (int)Math.Round(viewport.Height * worldPerFeature);
                     var rect = new Rect((int)Math.Round(center.X - width / 2d), (int)Math.Round(center.Y - height / 2d), width, height);
-                    _logger.LogDebug("[GeminiLocate] pos={Pos} votes={Votes} scaleErr={ScaleError:0.00}% ms={Ms:0.00} center=({X:0.00},{Y:0.00})",
-                        source, match.Votes, match.ScaleErrorPct, ms, center.X, center.Y);
-                    return new DragLocateResult(true, center, UsedDeadReckon: false, VerifiedRect: rect);
+                    _logger.LogDebug("[GeminiLocate] pos={Pos} votes={Votes} scaleErr={ScaleError:0.00}% ms={Ms:0.00} center=({X:0.00},{Y:0.00}) source={Source} warmMiss={WarmMiss}",
+                        positionSource, match.Votes, match.ScaleErrorPct, ms, center.X, center.Y, matchSource, warmRejection);
+                    return new DragLocateResult(true, center, UsedDeadReckon: false, VerifiedRect: rect, UsedWarm: usedWarm);
                 }
 
-                _logger.LogDebug("[GeminiLocate] pos={Pos} miss={Reason} votes={Votes} ms={Ms:0.00}",
-                    source, match.Rejection, match.Votes, ms);
+                _logger.LogDebug("[GeminiLocate] pos={Pos} miss={Reason} votes={Votes} ms={Ms:0.00} source={Source} warmMiss={WarmMiss}",
+                    positionSource, match.Rejection, match.Votes, ms, matchSource, warmRejection);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
@@ -2517,9 +2572,11 @@ public sealed class GeminiTpTask : ITpTask
                     {
                         if (preferRect)
                         {
+                            long rectStart = Stopwatch.GetTimestamp();
+                            bool usedWarm = false;
                             double rectRadius = Math.Max(priorRadius, 600);
                             Rect rectRaw = isTeyvat
-                                ? BigMapRegionMatcher.GetBigMapRectInRange(sb, grey, pc, rectRadius, currentZoom, queryCache)
+                                ? BigMapRegionMatcher.GetBigMapRectInRange(sb, grey, pc, rectRadius, currentZoom, out usedWarm, queryCache)
                                 : BigMapRegionMatcher.TryNonTeyvatLocalRect(sb, grey, pc, rectRadius, currentZoom, queryCache);
                             if (rectRaw != default)
                             {
@@ -2535,6 +2592,8 @@ public sealed class GeminiTpTask : ITpTask
                                         rectGenshin.Y + rectGenshin.Height / 2f);
                                     if (Distance(rectCenter, pc) <= rectRadius * 1.25)
                                     {
+                                        _logger.LogDebug("[GeminiRect] source={Source} zoom={Zoom:0.00} ms={Ms:0} (drag)",
+                                            usedWarm ? "warm_full" : "local", currentZoom, Stopwatch.GetElapsedTime(rectStart).TotalMilliseconds);
                                         return new DragLocateResult(true, rectCenter, UsedDeadReckon: false, VerifiedRect: rectGenshin, Occlusions: occlusions);
                                     }
                                 }
@@ -2543,6 +2602,15 @@ public sealed class GeminiTpTask : ITpTask
 
                         if (isTeyvat)
                         {
+                            if (!preferRect
+                                && BigMapRegionMatcher.TryTeyvatWarmPosition(sb, queryCache, includeRect: false, out var warm)
+                                && !warm.Center.IsEmpty() && ToGenshinFrom256(sb, warm.Center) is Point2f warmCenter
+                                && Distance(warmCenter, pc) <= priorRadius)
+                            {
+                                _logger.LogDebug("[GeminiLocate] pos=L2_BigMapWarmFull source=warm_full (drag)");
+                                return new DragLocateResult(true, warmCenter, UsedDeadReckon: false, Occlusions: occlusions);
+                            }
+
                             var local256 = BigMapRegionMatcher.GetBigMapPositionInRange(
                                 sb,
                                 grey,
@@ -2575,7 +2643,7 @@ public sealed class GeminiTpTask : ITpTask
                     {
                         if (isTeyvat && scene is SceneBaseMap sbTeyvatFull)
                         {
-                            imgPos = BigMapRegionMatcher.TryTeyvatFullKnnPosition(sbTeyvatFull, grey, queryCache: queryCache).Center;
+                            imgPos = BigMapRegionMatcher.TryTeyvatFullKnnPosition(sbTeyvatFull, grey, out _, queryCache: queryCache).Center;
                         }
                         else if (!isTeyvat && scene is SceneBaseMap sbFull)
                         {
@@ -2664,22 +2732,30 @@ public sealed class GeminiTpTask : ITpTask
         out Rect? verifiedRect,
         out string failReason,
         bool includeRect = true,
-        Action<DynamicBigMapOcclusions?>? updateOcclusions = null)
+        Action<DynamicBigMapOcclusions?>? updateOcclusions = null,
+        ImageRegion? frame = null,
+        BigMapRegionMatcher.SiftQueryCache? queryCache = null,
+        bool allowOneNnFallback = false)
     {
         verifiedRect = null;
         failReason = "ok";
         try
         {
-            using var ra = _runtime.CaptureToRectArea();
-            using var scaleBtn = ra.Find(_assets.MapScaleButtonRo);
-            if (!scaleBtn.IsExist())
+            using var ownedFrame = frame is null ? _runtime.CaptureToRectArea() : null;
+            var ra = frame ?? ownedFrame!;
+            using var scaleBtn = ownedFrame?.Find(_assets.MapScaleButtonRo);
+            if (scaleBtn is not null && !scaleBtn.IsExist())
             {
                 failReason = "notInBigMap";
                 updateOcclusions?.Invoke(null);
                 return null;
             }
 
-            updateOcclusions?.Invoke(BigMapDynamicOcclusionDetector.DetectFrame(ra.SrcMat));
+            if (ownedFrame is not null)
+            {
+                updateOcclusions?.Invoke(BigMapDynamicOcclusionDetector.DetectFrame(ra.SrcMat));
+            }
+
             var scene = MapManager.GetMap(mapName, _mapMatchingMethod);
             if (scene is not SceneBaseMap sb)
             {
@@ -2688,9 +2764,10 @@ public sealed class GeminiTpTask : ITpTask
             }
 
             bool isTeyvat = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
+            bool usedOneNn = false;
             var (pos, rect) = isTeyvat
                 ? BigMapRegionMatcher.GetBigMapPositionInRange(
-                    sb, ra.CacheGreyMat, centerGenshin, radiusGenshin, currentZoom, allowOneNnFallback: false, out _, includeRect)
+                    sb, ra.CacheGreyMat, centerGenshin, radiusGenshin, currentZoom, allowOneNnFallback, out usedOneNn, includeRect, queryCache)
                 : BigMapRegionMatcher.TryNonTeyvatLocalPosition(sb, ra.CacheGreyMat, centerGenshin, radiusGenshin, currentZoom, includeRect);
             if (pos.IsEmpty())
             {
@@ -2707,7 +2784,7 @@ public sealed class GeminiTpTask : ITpTask
 
             // 局部 SIFT 按缩放扩大取样窗口，距离校验也使用同一范围。
             double fetchRadius = BigMapRegionMatcher.GetLocalPositionFetchRadius(sb, currentZoom);
-            double acceptRadius = Math.Max(radiusGenshin, fetchRadius) * 1.15;
+            double acceptRadius = usedOneNn ? Math.Min(radiusGenshin, 220) : Math.Max(radiusGenshin, fetchRadius) * 1.15;
             double d = Distance(gp, centerGenshin);
             if (d <= acceptRadius)
             {
@@ -2749,8 +2826,14 @@ public sealed class GeminiTpTask : ITpTask
     private Point2f? TryLocateCenterFull(
         string mapName, double currentZoom, out Rect? verifiedRect, bool includeRect = true,
         Action<DynamicBigMapOcclusions?>? updateOcclusions = null)
+        => TryLocateCenterFullCore(mapName, currentZoom, out verifiedRect, out _, includeRect, updateOcclusions);
+
+    private Point2f? TryLocateCenterFullCore(
+        string mapName, double currentZoom, out Rect? verifiedRect, out bool usedWarm, bool includeRect,
+        Action<DynamicBigMapOcclusions?>? updateOcclusions)
     {
         verifiedRect = null;
+        usedWarm = false;
         try
         {
             using var ra = _runtime.CaptureToRectArea();
@@ -2769,27 +2852,14 @@ public sealed class GeminiTpTask : ITpTask
 
             bool isTeyvat = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
             var (p, rect) = isTeyvat
-                ? BigMapRegionMatcher.TryTeyvatFullKnnPosition(scene, ra.CacheGreyMat, includeRect)
+                ? BigMapRegionMatcher.TryTeyvatFullKnnPosition(scene, ra.CacheGreyMat, out usedWarm, includeRect)
                 : BigMapRegionMatcher.TryNonTeyvatFullKnnPosition(scene, ra.CacheGreyMat, includeRect);
             if (p.IsEmpty() && !isTeyvat && scene is SeaOfBygoneErasMap)
             {
                 p = scene.GetBigMapPosition(ra.CacheGreyMat);
             }
 
-            if (p.IsEmpty())
-            {
-                return null;
-            }
-
-            var center = isTeyvat ? ToGenshinFrom256(scene, p) : scene.ConvertImageCoordinatesToGenshinMapCoordinates(p);
-            if (center.HasValue && rect != default
-                && ValidateFullBigMapRect(rect, mapName, scene, ra.Width, ra.Height, currentZoom,
-                    priorCenter: center, maxCenterDistGenshin: GetFullRectMaxCenterDistance(mapName, ra.Width, currentZoom)))
-            {
-                verifiedRect = ToGenshinRect(scene, rect, isTeyvat);
-            }
-
-            return center;
+            return ConvertFullPosition(mapName, currentZoom, scene, ra, (p, rect), out verifiedRect);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
@@ -2797,8 +2867,60 @@ public sealed class GeminiTpTask : ITpTask
         }
     }
 
+    private Point2f? ConvertFullPosition(string mapName, double zoom, SceneBaseMap scene, ImageRegion frame,
+        (Point2f Center, Rect Rect) position, out Rect? verifiedRect)
+    {
+        verifiedRect = null;
+        if (position.Center.IsEmpty())
+        {
+            return null;
+        }
+
+        bool isTeyvat = mapName == nameof(MapTypes.Teyvat);
+        var center = isTeyvat ? ToGenshinFrom256(scene, position.Center) : scene.ConvertImageCoordinatesToGenshinMapCoordinates(position.Center);
+        if (center.HasValue && position.Rect != default
+            && ValidateFullBigMapRect(position.Rect, mapName, scene, frame.Width, frame.Height, zoom,
+                priorCenter: center, maxCenterDistGenshin: GetFullRectMaxCenterDistance(mapName, frame.Width, zoom)))
+        {
+            verifiedRect = ToGenshinRect(scene, position.Rect, isTeyvat);
+        }
+
+        return center;
+    }
+
+    private void WarmUpTeyvatFlann()
+    {
+        try
+        {
+            _ = BigMapRegionMatcher.TryWarmUpTeyvatFlannAsync(MapManager.GetMap(MapTypes.Teyvat, _mapMatchingMethod) as SceneBaseMap);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
+        {
+            _logger.LogDebug(ex, "[GeminiLocate] WarmFull warm-up unavailable");
+        }
+    }
+
+    private Rect GetFullRect(ISceneMap scene, Mat grey, bool tryWarm, double zoom,
+        Point2f? prior, double? maxCenterDist, out bool usedWarm)
+    {
+        usedWarm = false;
+        if (tryWarm && scene is SceneBaseMap teyvat)
+        {
+            using var queries = new BigMapRegionMatcher.SiftQueryCache(grey);
+            if (BigMapRegionMatcher.TryTeyvatWarmPosition(teyvat, queries, includeRect: true, out var warm)
+                && ValidateFullBigMapRect(warm.Rect, nameof(MapTypes.Teyvat), teyvat, grey.Width, grey.Height, zoom, prior, maxCenterDist))
+            {
+                usedWarm = true;
+                return warm.Rect;
+            }
+        }
+
+        return scene.GetBigMapRect(grey);
+    }
+
     private Rect TryGetBigMapRectQuick(string mapName, Point2f? priorCenter, double currentZoom, out DynamicBigMapOcclusions? occlusions)
     {
+        long rectStart = Stopwatch.GetTimestamp();
         occlusions = null;
         try
         {
@@ -2813,17 +2935,21 @@ public sealed class GeminiTpTask : ITpTask
             bool isTeyvat = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
             var scene = MapManager.GetMap(mapName, _mapMatchingMethod);
             Rect rect = default;
+            bool usedWarm = false;
+            bool localRectHit = false;
 
             if (priorCenter is Point2f pc && scene is SceneBaseMap sb)
             {
                 rect = isTeyvat
-                    ? BigMapRegionMatcher.GetBigMapRectInRange(sb, ra.CacheGreyMat, pc, 600, currentZoom)
+                    ? BigMapRegionMatcher.GetBigMapRectInRange(sb, ra.CacheGreyMat, pc, 600, currentZoom, out usedWarm)
                     : BigMapRegionMatcher.TryNonTeyvatLocalRect(sb, ra.CacheGreyMat, pc, 600, currentZoom);
+                localRectHit = rect != default;
             }
 
             if (rect == default)
             {
                 var sbFull = scene as SceneBaseMap;
+                double? maxCenterDist = priorCenter.HasValue ? GetFullRectMaxCenterDistance(mapName, ra.Width, currentZoom) : null;
                 if (!isTeyvat && sbFull is not null)
                 {
                     rect = BigMapRegionMatcher.TryNonTeyvatFullKnnRect(sbFull, ra.CacheGreyMat);
@@ -2831,14 +2957,19 @@ public sealed class GeminiTpTask : ITpTask
 
                 if (rect == default)
                 {
-                    rect = scene.GetBigMapRect(ra.CacheGreyMat);
+                    rect = GetFullRect(scene, ra.CacheGreyMat, isTeyvat && priorCenter is null, currentZoom, priorCenter, maxCenterDist, out usedWarm);
                 }
 
-                double? maxCenterDist = priorCenter.HasValue ? GetFullRectMaxCenterDistance(mapName, ra.Width, currentZoom) : null;
-                if (!ValidateFullBigMapRect(rect, mapName, sbFull, ra.Width, ra.Height, currentZoom, priorCenter, maxCenterDist))
+                if (!usedWarm && !ValidateFullBigMapRect(rect, mapName, sbFull, ra.Width, ra.Height, currentZoom, priorCenter, maxCenterDist))
                 {
                     return default;
                 }
+            }
+
+            if (rect != default)
+            {
+                _logger.LogDebug("[GeminiRect] source={Source} zoom={Zoom:0.00} ms={Ms:0} (quick)",
+                    usedWarm ? "warm_full" : localRectHit ? "local" : "full", currentZoom, Stopwatch.GetElapsedTime(rectStart).TotalMilliseconds);
             }
 
             return ToGenshinRect(scene, rect, isTeyvat) ?? default;
@@ -2909,6 +3040,7 @@ public sealed class GeminiTpTask : ITpTask
             }
 
             bool localRectHit = false;
+            bool usedWarm = false;
             double effectiveZoomCheck = maxAllowedZoom.HasValue || zoomChangedForRecover || !double.IsFinite(currentZoom)
                 ? (-5 * GetBigMapScaleFromSlider(scaleBtn)) + 6
                 : currentZoom;
@@ -2923,7 +3055,7 @@ public sealed class GeminiTpTask : ITpTask
                 if (!zoomChangedForRecover && priorCenter is Point2f pc && scene is SceneBaseMap sb)
                 {
                     rect = isTeyvat
-                        ? BigMapRegionMatcher.GetBigMapRectInRange(sb, ra.CacheGreyMat, pc, 600, effectiveZoomCheck)
+                        ? BigMapRegionMatcher.GetBigMapRectInRange(sb, ra.CacheGreyMat, pc, 600, effectiveZoomCheck, out usedWarm)
                         : BigMapRegionMatcher.TryNonTeyvatLocalRect(sb, ra.CacheGreyMat, pc, 600, effectiveZoomCheck);
                     localRectHit = rect != default;
                 }
@@ -2933,16 +3065,17 @@ public sealed class GeminiTpTask : ITpTask
                     rect = BigMapRegionMatcher.TryNonTeyvatFullKnnRect(sbFull, ra.CacheGreyMat);
                 }
 
+                double? maxCenterDist = priorCenter.HasValue
+                    ? GetFullRectMaxCenterDistance(mapName, ra.Width, effectiveZoomCheck) * (zoomChangedForRecover ? 1.5 : 1.0)
+                    : null;
                 if (rect == default)
                 {
-                    rect = scene.GetBigMapRect(ra.CacheGreyMat);
+                    rect = GetFullRect(scene, ra.CacheGreyMat, isTeyvat && (zoomChangedForRecover || priorCenter is null),
+                        effectiveZoomCheck, priorCenter, maxCenterDist, out usedWarm);
                 }
 
-                if (!localRectHit && rect != default)
+                if (!localRectHit && !usedWarm && rect != default)
                 {
-                    double? maxCenterDist = priorCenter.HasValue
-                        ? GetFullRectMaxCenterDistance(mapName, ra.Width, effectiveZoomCheck) * (zoomChangedForRecover ? 1.5 : 1.0)
-                        : null;
                     if (!ValidateFullBigMapRect(rect, mapName, scene as SceneBaseMap, ra.Width, ra.Height, effectiveZoomCheck, priorCenter, maxCenterDist))
                     {
                         _logger.LogDebug("[GeminiRect] 拦截异常全图Rect(zoom={Z:0.00})，转入恢复流程", effectiveZoomCheck);
@@ -2961,7 +3094,7 @@ public sealed class GeminiTpTask : ITpTask
                 double elapsedMs = rectSw.Elapsed.TotalMilliseconds;
                 bool slowOrRecover = _settings.DebugProbeMode && (zoomChangedForRecover || (!localRectHit && elapsedMs >= 200d));
                 LogLevel level = slowOrRecover ? LogLevel.Information : LogLevel.Debug;
-                string source = localRectHit ? "local" : "full";
+                string source = usedWarm ? "warm_full" : localRectHit ? "local" : "full";
                 if (zoomChangedForRecover)
                 {
                     _logger.Log(level, "[GeminiRect] source={Src} zoom={Z:0.00} ms={Ms:0} (recoverZoom)", source, effectiveZoomCheck, elapsedMs);
@@ -3034,13 +3167,14 @@ public sealed class GeminiTpTask : ITpTask
                             if (centerFrom55 is Point2f center && scene is SceneBaseMap sbRedo)
                             {
                                 redoRect = isTeyvat
-                                    ? BigMapRegionMatcher.GetBigMapRectInRange(sbRedo, raRedo.CacheGreyMat, center, 600, redoZoom)
+                                    ? BigMapRegionMatcher.GetBigMapRectInRange(sbRedo, raRedo.CacheGreyMat, center, 600, redoZoom, out _)
                                     : BigMapRegionMatcher.TryNonTeyvatLocalRect(sbRedo, raRedo.CacheGreyMat, center, 600, redoZoom);
                             }
 
                             if (redoRect == default)
                             {
-                                redoRect = scene.GetBigMapRect(raRedo.CacheGreyMat);
+                                redoRect = GetFullRect(scene, raRedo.CacheGreyMat, isTeyvat && priorCenter is null,
+                                    redoZoom, centerFrom55, 2400.0, out _);
                                 if (!ValidateFullBigMapRect(redoRect, mapName, scene as SceneBaseMap, raRedo.Width, raRedo.Height, redoZoom, centerFrom55, 2400.0))
                                 {
                                     redoRect = default;

@@ -9,20 +9,23 @@ using OpenCvSharp;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using OpenCvSharp.Features2D;
 
 namespace BetterGI.Plugin.GeminiTeleport;
 
 /// <summary>
 /// 大地图局部区块 SIFT 定位器：
-/// 1. 提瓦特 256 尺度区块限定中心匹配 <see cref="GetBigMapPositionInRange"/>；
-/// 2. 提瓦特 256 尺度区块限定矩形匹配 <see cref="GetBigMapRectInRange"/>（将 ~425ms 全图 KnnMatchRect 压至 ~50ms）；
+/// 1. 提瓦特 256 尺度热全图及局部区块中心匹配 <see cref="GetBigMapPositionInRange"/>；
+/// 2. 提瓦特 256 尺度带先验围栏的矩形匹配 <see cref="GetBigMapRectInRange"/>；
 /// 3. 非提瓦特独立地图特征子集中心/矩形匹配（含旧日之海 0.5x 快速降采样匹配，避开宿主未赋值的 <c>SceneBaseMap.MapImageBlockWidth</c>）。
 /// </summary>
 internal static class BigMapRegionMatcher
 {
     internal const int MinReliableTeyvatViewportKeyPoints = 260;
     internal const int CriticalLowTeyvatViewportKeyPoints = 160;
+
+    internal static Task TryWarmUpTeyvatFlannAsync(SceneBaseMap? teyvat) => TeyvatFlannIndexCache.WarmUpAsync(teyvat);
 
     public static bool TryCountTeyvatViewportKeyPoints(
         SceneBaseMap? teyvat, Point2f centerGenshin, double zoomLevel, double mapScaleFactor, out int keyPointCount)
@@ -109,11 +112,20 @@ internal static class BigMapRegionMatcher
     /// 提瓦特全图 Lowe 比例检验中心定位（返回 256 尺度图像中心坐标，杜绝黑海/黑雾帧 1-NN 幻觉，失败返回 default）。
     /// </summary>
     public static (Point2f Center, Rect Rect) TryTeyvatFullKnnPosition(
-        SceneBaseMap teyvat, Mat greyBigMapMat, bool includeRect = false, SiftQueryCache? queryCache = null)
+        SceneBaseMap teyvat, Mat greyBigMapMat, out bool usedWarm, bool includeRect = false, SiftQueryCache? queryCache = null)
     {
+        usedWarm = false;
         if (teyvat is null || greyBigMapMat is null || greyBigMapMat.Empty())
         {
             return default;
+        }
+
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var queries = queryCache ?? ownedQueryCache!;
+        if (TryTeyvatWarmPosition(teyvat, queries, includeRect, out var warm) && !warm.Center.IsEmpty())
+        {
+            usedWarm = true;
+            return warm;
         }
 
         var layer = BigMapTeyvat256Layer.GetInstance(teyvat);
@@ -122,10 +134,31 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
-        var match = (queryCache ?? ownedQueryCache!).Get(4).MatchPosition(layer.TrainKeyPoints, layer.TrainDescriptors, includeRect);
-        return float.IsFinite(match.Center.X) && float.IsFinite(match.Center.Y) && !match.Center.IsEmpty() ? match : default;
+        return FinitePosition(queries.Get(4).MatchPosition(layer.TrainKeyPoints, layer.TrainDescriptors, includeRect));
     }
+
+    internal static bool TryTeyvatWarmPosition(
+        SceneBaseMap teyvat, SiftQueryCache queries, bool includeRect, out (Point2f Center, Rect Rect) position)
+    {
+        position = default;
+        if (!TeyvatFlannIndexCache.IsReadyFor(teyvat) || !queries.Get(4).TryMatchWarmPosition(teyvat, includeRect, out position))
+        {
+            return false;
+        }
+
+        position = FinitePosition(position);
+        const int units = BigMapTeyvat256Layer.BigMap256ScaleTo2048;
+        if (position.Center.X < 0 || position.Center.Y < 0
+            || position.Center.X >= teyvat.MapSize.Width / units || position.Center.Y >= teyvat.MapSize.Height / units)
+        {
+            position = default;
+        }
+
+        return true;
+    }
+
+    private static (Point2f Center, Rect Rect) FinitePosition((Point2f Center, Rect Rect) match)
+        => float.IsFinite(match.Center.X) && float.IsFinite(match.Center.Y) && !match.Center.IsEmpty() ? match : default;
 
     /// <summary>
     /// 提瓦特局部区块中心定位（含是否命中 1-NN 兜底标记，供上层对单目 1-NN 施加更严格的漂移门控）。
@@ -182,20 +215,20 @@ internal static class BigMapRegionMatcher
     private static double TeyvatScreenPixelTo256(double zoom, double imageScale, double mapScaleFactor)
         => zoom * imageScale / (BigMapTeyvat256Layer.BigMap256ScaleTo2048 * mapScaleFactor);
 
-    internal static (Rect2d Viewport, UndergroundMapPositioning.Match Match) TryMatchTeyvatUndergroundRectInRange(
+    internal static (Rect2d Viewport, UndergroundMapPositioning.Match Match, bool UsedWarm, string? WarmRejection) TryMatchTeyvatUndergroundRectInRange(
         SceneBaseMap teyvat, Mat bgrFrame, Point2f prior, double priorRadius, double currentZoom, double mapScaleFactor,
         bool isOpeningFrame = false)
     {
         if (currentZoom is not (>= 1 and <= 6) || !double.IsFinite(mapScaleFactor) || mapScaleFactor <= 0
             || !double.IsFinite(priorRadius) || priorRadius <= 0 || !float.IsFinite(prior.X) || !float.IsFinite(prior.Y))
         {
-            return (default, UndergroundMapPositioning.Match.Rejected("missing_prior_or_zoom"));
+            return (default, UndergroundMapPositioning.Match.Rejected("missing_prior_or_zoom"), false, null);
         }
 
         var gate = UndergroundMapPositioning.EvaluateUndergroundPreGate(bgrFrame);
         if (gate is not null)
         {
-            return (default, UndergroundMapPositioning.Match.Rejected(gate));
+            return (default, UndergroundMapPositioning.Match.Rejected(gate), false, null);
         }
 
         // 宿主通常已缩至 1080p 基准。保持超宽视口的原比例，缩小截图按真实素材比例换算。
@@ -203,48 +236,68 @@ internal static class BigMapRegionMatcher
         double queryResize = Math.Min(1, 0.25 / frameScale);
         using var grey = new Mat();
         Cv2.CvtColor(bgrFrame, grey, bgrFrame.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
+        double imageScale = GetMapImageBlockWidthScale(teyvat);
+        double scale = TeyvatScreenPixelTo256(currentZoom, imageScale, mapScaleFactor) / (queryResize * frameScale);
+        using var warmQuery = TeyvatFlannIndexCache.IsReadyFor(teyvat) ? SiftQuery.CreateBrightened(grey, queryResize) : null;
+        string? warmRejection = null;
+        if (warmQuery is not null && warmQuery.TryMatchWarmKnownScale(teyvat, scale, isOpeningFrame, out var warmMatch))
+        {
+            var (viewport, match) = ValidateViewport(warmMatch);
+            if (match.Rejection is null or "no_descriptors")
+            {
+                return (viewport, match, true, match.Rejection);
+            }
+
+            warmRejection = match.Rejection;
+        }
+
         // 地区先验是中心的容差。特征范围另外至少覆盖按当前缩放计算的视口。
         double fetchRadius = Math.Max(priorRadius, GetLocalPositionFetchRadius(teyvat, currentZoom));
-        if (!TryBuildTeyvatMergedBlock(teyvat, grey, prior, fetchRadius, out var merged, out double imageScale, padding: 0))
+        if (!TryBuildTeyvatMergedBlock(teyvat, grey, prior, fetchRadius, out var merged, out _, padding: 0))
         {
-            return (default, UndergroundMapPositioning.Match.Rejected("local_features"));
+            return (default, UndergroundMapPositioning.Match.Rejected("local_features"), false, warmRejection);
         }
 
         using var descriptors = merged.Descriptor;
         if (descriptors is null || descriptors.Empty() || descriptors.Rows < 2)
         {
-            return (default, UndergroundMapPositioning.Match.Rejected("local_features"));
+            return (default, UndergroundMapPositioning.Match.Rejected("local_features"), false, warmRejection);
         }
 
-        double scale = TeyvatScreenPixelTo256(currentZoom, imageScale, mapScaleFactor) / (queryResize * frameScale);
-        using var query = SiftQuery.CreateBrightened(grey, queryResize);
-        var match = query.MatchKnownScale(merged.KeyPointArray, descriptors, scale, isOpeningFrame);
-        if (match.Rejection is not null)
+        using var localQuery = warmQuery is null ? SiftQuery.CreateBrightened(grey, queryResize) : null;
+        var (localViewport, localMatch) = ValidateViewport(
+            (warmQuery ?? localQuery!).MatchKnownScale(merged.KeyPointArray, descriptors, scale, isOpeningFrame));
+        return (localViewport, localMatch, false, warmRejection);
+
+        (Rect2d Viewport, UndergroundMapPositioning.Match Match) ValidateViewport(UndergroundMapPositioning.Match match)
         {
-            return (default, match);
-        }
+            if (match.Rejection is not null)
+            {
+                return (default, match);
+            }
 
-        const int units = BigMapTeyvat256Layer.BigMap256ScaleTo2048;
-        var center = match.Center;
-        var priorImage = teyvat.ConvertGenshinMapCoordinatesToImageCoordinates(prior);
-        double priorDx = center.X - priorImage.X / units;
-        double priorDy = center.Y - priorImage.Y / units;
-        double priorLimit = priorRadius * imageScale / units;
-        if (center.X < 0 || center.Y < 0 || center.X >= teyvat.MapSize.Width / units || center.Y >= teyvat.MapSize.Height / units)
-        {
-            return (default, match with { Center = default, Scale = 0, Rejection = "map_bounds" });
-        }
+            const int units = BigMapTeyvat256Layer.BigMap256ScaleTo2048;
+            var center = match.Center;
+            var priorImage = teyvat.ConvertGenshinMapCoordinatesToImageCoordinates(prior);
+            double priorDx = center.X - priorImage.X / units;
+            double priorDy = center.Y - priorImage.Y / units;
+            double priorLimit = priorRadius * imageScale / units;
+            if (center.X < 0 || center.Y < 0 || center.X >= teyvat.MapSize.Width / units || center.Y >= teyvat.MapSize.Height / units)
+            {
+                return (default, match with { Center = default, Scale = 0, Rejection = "map_bounds" });
+            }
 
-        if (Math.Abs(priorDx) > priorLimit || Math.Abs(priorDy) > priorLimit)
-        {
-            return (default, match with { Center = default, Scale = 0, Rejection = "prior_bounds" });
-        }
+            if (Math.Abs(priorDx) > priorLimit || Math.Abs(priorDy) > priorLimit)
+            {
+                return (default, match with { Center = default, Scale = 0, Rejection = "prior_bounds" });
+            }
 
-        // 点击发生在画布停稳后，首帧只沿用拟合中心。
-        double rectScale = isOpeningFrame ? scale : match.Scale;
-        double width = bgrFrame.Width * queryResize * rectScale;
-        double height = bgrFrame.Height * queryResize * rectScale;
-        return (new Rect2d(center.X - width / 2, center.Y - height / 2, width, height), match);
+            // 点击发生在画布停稳后，首帧只沿用拟合中心。
+            double rectScale = isOpeningFrame ? scale : match.Scale;
+            double width = bgrFrame.Width * queryResize * rectScale;
+            double height = bgrFrame.Height * queryResize * rectScale;
+            return (new Rect2d(center.X - width / 2, center.Y - height / 2, width, height), match);
+        }
     }
 
     /// <summary>
@@ -256,9 +309,24 @@ internal static class BigMapRegionMatcher
         Point2f genshinCenter,
         double genshinRadius,
         double currentZoom,
+        out bool usedWarm,
         SiftQueryCache? queryCache = null)
     {
+        usedWarm = false;
+        if (teyvat is null || greyBigMapMat is null || greyBigMapMat.Empty())
+        {
+            return default;
+        }
+
         double effectiveRadius = GetLocalRectRadius(teyvat, genshinRadius, currentZoom);
+        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
+        var queries = queryCache ?? ownedQueryCache!;
+        if (TryTeyvatWarmPosition(teyvat, queries, includeRect: true, out var warm)
+            && IsLocalRectValid(warm.Rect, teyvat, greyBigMapMat.Size(), genshinCenter, effectiveRadius, isTeyvat: true))
+        {
+            usedWarm = true;
+            return warm.Rect;
+        }
 
         if (!TryBuildTeyvatMergedBlock(teyvat, greyBigMapMat, genshinCenter, effectiveRadius, out var merged, out _))
         {
@@ -271,8 +339,7 @@ internal static class BigMapRegionMatcher
             return default;
         }
 
-        using var ownedQueryCache = queryCache is null ? new SiftQueryCache(greyBigMapMat) : null;
-        var rect256 = (queryCache ?? ownedQueryCache!).Get(4).MatchRect(merged.KeyPointArray, mergedDescriptor);
+        var rect256 = queries.Get(4).MatchRect(merged.KeyPointArray, mergedDescriptor);
         return IsLocalRectValid(rect256, teyvat, greyBigMapMat.Size(), genshinCenter, effectiveRadius, isTeyvat: true)
             ? rect256
             : default;
@@ -571,6 +638,29 @@ internal static class BigMapRegionMatcher
             KeyPoint[] trainPoints, Mat trainDesc, bool includeRect, bool useOneNn = false)
         {
             using var homography = FindHomography(trainPoints, trainDesc, useOneNn);
+            return PositionFromHomography(homography, includeRect);
+        }
+
+        internal bool TryMatchWarmPosition(SceneBaseMap teyvat, bool includeRect, out (Point2f Center, Rect Rect) position)
+        {
+            position = default;
+            if (_descriptors.Empty())
+            {
+                return true;
+            }
+
+            if (!TeyvatFlannIndexCache.TryMatchKnn(teyvat, _descriptors, out var points, out var neighbors))
+            {
+                return false;
+            }
+
+            using var homography = FindHomography(points, LoweMatches(neighbors), minMatches: 7);
+            position = PositionFromHomography(homography, includeRect);
+            return true;
+        }
+
+        private (Point2f Center, Rect Rect) PositionFromHomography(Mat? homography, bool includeRect)
+        {
             if (homography is null || homography.Empty())
             {
                 return default;
@@ -601,12 +691,29 @@ internal static class BigMapRegionMatcher
 
             using var matcher = DescriptorMatcher.Create(DescriptorMatcherType.FlannBased.ToString());
             return UndergroundMapPositioning.SolveTranslation(
-                LoweMatches(matcher, trainDesc), _keyPoints, trainPoints, _size, scale, isOpeningFrame);
+                LoweMatches(matcher.KnnMatch(_descriptors, trainDesc, k: 2)), _keyPoints, trainPoints, _size, scale, isOpeningFrame);
         }
 
-        private DMatch[] LoweMatches(DescriptorMatcher matcher, Mat trainDesc)
-            => matcher.KnnMatch(_descriptors, trainDesc, k: 2)
-                .Where(pair => pair.Length == 2 && pair[0].Distance < 0.75 * pair[1].Distance)
+        internal bool TryMatchWarmKnownScale(SceneBaseMap teyvat, double scale, bool isOpeningFrame, out UndergroundMapPositioning.Match match)
+        {
+            if (_descriptors.Empty())
+            {
+                match = UndergroundMapPositioning.Match.Rejected("no_descriptors");
+                return true;
+            }
+
+            match = default;
+            if (!TeyvatFlannIndexCache.TryMatchKnn(teyvat, _descriptors, out var points, out var neighbors))
+            {
+                return false;
+            }
+
+            match = UndergroundMapPositioning.SolveTranslation(LoweMatches(neighbors), _keyPoints, points, _size, scale, isOpeningFrame);
+            return true;
+        }
+
+        private static DMatch[] LoweMatches(DMatch[][] neighbors)
+            => neighbors.Where(pair => pair.Length == 2 && pair[0].Distance < 0.75 * pair[1].Distance)
                 .Select(pair => pair[0]).ToArray();
 
         private Mat? FindHomography(KeyPoint[] trainPoints, Mat trainDesc, bool useOneNn)
@@ -627,10 +734,15 @@ internal static class BigMapRegionMatcher
             }
             else
             {
-                matches = LoweMatches(matcher, trainDesc);
+                matches = LoweMatches(matcher.KnnMatch(_descriptors, trainDesc, k: 2));
             }
 
-            if (matches.Length < (useOneNn ? 4 : 7))
+            return FindHomography(trainPoints, matches, useOneNn ? 4 : 7);
+        }
+
+        private Mat? FindHomography(KeyPoint[] trainPoints, DMatch[] matches, int minMatches)
+        {
+            if (matches.Length < minMatches)
             {
                 return null;
             }
