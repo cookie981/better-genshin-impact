@@ -140,6 +140,7 @@ internal sealed class TeleportConfirmExecutor
             "ObsidianTotemPole.png" => "NatlanObsidianTotemPole",
             "NodKraiMeetingPoint.png" => "NodKraiMeetingPoint",
             "SnezhnayaMeetingPoint.png" => "SnezhnayaMeetingPoint",
+            "Novokitezhgrad.png" => "Novokitezhgrad",
             "Train.png" => "Train",
             "TheCatsTail.png" => "TheCatsTail",
             "StygianOnslaught.png" => "StygianOnslaught",
@@ -165,6 +166,7 @@ internal sealed class TeleportConfirmExecutor
             "NatlanObsidianTotemPole" or
             "NodKraiMeetingPoint" or
             "SnezhnayaMeetingPoint" or
+            "Novokitezhgrad" or
             "Train" or
             "TheCatsTail" or
             "StygianOnslaught";

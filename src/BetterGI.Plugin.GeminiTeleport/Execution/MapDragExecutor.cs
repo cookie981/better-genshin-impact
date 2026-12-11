@@ -27,7 +27,8 @@ internal readonly record struct DragLocateResult(
     bool UsedDeadReckon,
     Rect VerifiedRect = default,
     DynamicBigMapOcclusions? Occlusions = null,
-    bool UsedWarm = false);
+    bool UsedWarm = false,
+    bool UsedLocal = false);
 
 internal sealed record DragStepOutcome(
     bool Succeeded,
@@ -49,13 +50,16 @@ internal sealed record DragStepOutcome(
 /// 1. 数学投影避让当前视图内所有传送点图标，杜绝压中图标导致的拖动失效；
 /// 2. 仿射死区阻尼模型（actualPx = slope * (intentPx - deadzone)）分图/分缩放档精确补偿并 EMA 自校准斜率；
 /// 3. 按操作档位执行分步拖动与刹车，按识别档位在刹车期间并行停稳与 SIFT/Rect 定位；
-/// 4. 12 点宽网格采样 + 平坦海面方差保护，避免纯海洋误判未拖动。
+/// 4. 常规画布使用 12 点采样，海面和黑雾使用 48 点采样确认运动和停稳。
 /// </summary>
 internal sealed class MapDragExecutor
 {
     internal enum DragSettleStatus { Settled, TimedOut, NoMotion }
+    internal enum DragLocationStatus { Located, NoMotion, DeadReckon, Missing, Anomaly }
 
     internal const int MapSamplePointCount = 12;
+    internal const int LowContrastSamplePointCount = 48;
+    private const int LowContrastRange = 30;
     internal const double HighZoomThreshold = 5.2;
     internal const int MoveStepDivisorPx = 40;
     internal const int MaxMoveSteps = 40;
@@ -237,15 +241,31 @@ internal sealed class MapDragExecutor
         bool midCheckZeroMove = false;
         bool noMotionAfterDrag = false;
         bool isMouseDown = false;
-        bool locateFailed = false;
-        bool usedDeadReckon = false;
-        Point2f recognizedCenter = currentCenter;
-        Rect verifiedRect = default;
-        DynamicBigMapOcclusions? settledOcclusions = null;
+        DragLocateResult locateResult = default;
+        bool allowDeadReckonNow = false;
+        bool lowContrastLanding = false;
 
         int stepInterval = _delays.DragStepIntervalMs;
         int preHold = _delays.DragPreHoldMs;
         int step0Hold = _delays.DragStep0HoldMs;
+
+        async Task DismissBlockingPopupAsync()
+        {
+            blockedByPopup = true;
+            _runtime.Input.Foreground.Mouse.LeftButtonUp();
+            isMouseDown = false;
+            await PreciseDelayHelper.DelayAsync(_runtime, _delays.WhitePanelDismissDelayMs, _ct);
+
+            using var frame = _runtime.CaptureToRectArea();
+            using var scale = frame.Find(_assets.MapScaleButtonRo);
+            using var close = frame.Find(_assets.MapCloseButtonWhiteRo);
+            if (scale.IsExist() && close.IsExist())
+            {
+                _logger.LogWarning("[GeminiDrag] 检测到弹层遮挡拖动，按 ESC 关闭后重试");
+                _runtime.Input.Foreground.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
+                await PreciseDelayHelper.DelayAsync(_runtime, _delays.PopupDismissAfterEscDelayMs, _ct);
+            }
+        }
 
         MoveTo1080P(startPt.X, startPt.Y, realRect);
         await PreciseDelayHelper.DelayAsync(_runtime, preHold, _ct);
@@ -253,7 +273,9 @@ internal sealed class MapDragExecutor
         Vec3b[] sampleBefore = new Vec3b[MapSamplePointCount];
         Vec3b[] sampleMid = new Vec3b[MapSamplePointCount];
         bool hasSample = false;
-        bool sampleIsFlat = false;
+        bool lowContrast = false;
+        bool motionUnknown = false;
+        bool motionDetected = false;
         int motionThreshold = MapSampleThreshold(3, isUndergroundDarkened);
         int settleThreshold = MapSampleThreshold(2, isUndergroundDarkened);
 
@@ -266,7 +288,14 @@ internal sealed class MapDragExecutor
             using (var snapBefore = _runtime.CaptureToRectArea())
             {
                 hasSample = TryCaptureCentralMapSamples(snapBefore.SrcMat, sampleBefore);
-                sampleIsFlat = hasSample && IsMapSampleFlat(sampleBefore, MapSampleThreshold(10, isUndergroundDarkened));
+                lowContrast = hasSample && IsMapSampleFlat(sampleBefore, LowContrastRange);
+                if (lowContrast)
+                {
+                    sampleBefore = new Vec3b[LowContrastSamplePointCount];
+                    sampleMid = new Vec3b[LowContrastSamplePointCount];
+                    hasSample = TryCaptureLowContrastMapSamples(snapBefore.SrcMat, sampleBefore);
+                    motionUnknown = hasSample && IsSampleRangeWithin(sampleBefore, LowContrastSamplePointCount, 2);
+                }
             }
 
             double[] stepWeights = GenerateCosineStepWeights(steps);
@@ -292,31 +321,19 @@ internal sealed class MapDragExecutor
                 {
                     midChecked = true;
                     using var snapMid = _runtime.CaptureToRectArea();
-                    if (TryCaptureCentralMapSamples(snapMid.SrcMat, sampleMid)
-                        && AreMapSamplesClose(sampleMid, sampleBefore, settleThreshold))
+                    if (TryCaptureDragSamples(snapMid.SrcMat, sampleMid, lowContrast)
+                        && (lowContrast
+                            ? !DidLowContrastMapMove(sampleBefore, sampleMid, isUndergroundDarkened)
+                            : AreMapSamplesClose(sampleMid, sampleBefore, settleThreshold)))
                     {
                         using var scaleBtn = snapMid.Find(_assets.MapScaleButtonRo);
                         using var escBtn = snapMid.Find(_assets.MapCloseButtonWhiteRo);
                         if (scaleBtn.IsExist() && escBtn.IsExist())
                         {
-                            blockedByPopup = true;
-                            _runtime.Input.Foreground.Mouse.LeftButtonUp();
-                            isMouseDown = false;
-                            await PreciseDelayHelper.DelayAsync(_runtime, _delays.WhitePanelDismissDelayMs, _ct);
-
-                            using var snapBeforeEsc = _runtime.CaptureToRectArea();
-                            using var scaleBeforeEsc = snapBeforeEsc.Find(_assets.MapScaleButtonRo);
-                            using var whiteBeforeEsc = snapBeforeEsc.Find(_assets.MapCloseButtonWhiteRo);
-                            if (scaleBeforeEsc.IsExist() && whiteBeforeEsc.IsExist())
-                            {
-                                _logger.LogWarning("[GeminiDrag] 检测到弹层遮挡拖动，按 ESC 关闭后重试");
-                                _runtime.Input.Foreground.Keyboard.KeyPress(User32.VK.VK_ESCAPE);
-                                await PreciseDelayHelper.DelayAsync(_runtime, _delays.PopupDismissAfterEscDelayMs, _ct);
-                            }
-
+                            await DismissBlockingPopupAsync();
                             break;
                         }
-                        else if (!sampleIsFlat && dragLenPx >= 120 && stepInterval > 6)
+                        else if (!lowContrast && dragLenPx >= 120 && stepInterval > 6)
                         {
                             midCheckZeroMove = true;
                             break;
@@ -332,16 +349,19 @@ internal sealed class MapDragExecutor
                 bool isHighZoom = IsHighZoomDrag(currentZoom);
                 int dragMinSettleMs = _delays.GetDragMinSettleMs(isLongDrag, isHighZoom);
                 int dragStableTimeoutMs = _delays.GetDragStableTimeoutMs(isLongDrag, isHighZoom);
-                var settledSamples = new Vec3b[MapSamplePointCount];
-                var (settleStatus, settledFrame, hasSettledSamples) = await WaitDragSettleAsync(
+                var settledSamples = new Vec3b[sampleBefore.Length];
+                var (settleStatus, settledFrame, hasSettledSamples, moved) = await WaitDragSettleAsync(
                     hasSample ? sampleBefore : null,
-                    expectMotion: rawExpectedWorldDist > 180 && !sampleIsFlat,
+                    expectMotion: !motionUnknown && (lowContrast || rawExpectedWorldDist > 180 || canDeadReckon),
                     minSettleMs: dragMinSettleMs,
                     stableTimeoutMs: dragStableTimeoutMs,
                     settledSamplesOut: settledSamples,
+                    lowContrast: lowContrast,
                     isUndergroundDarkened: isUndergroundDarkened);
 
                 using var stableFrame = settledFrame;
+                motionDetected = moved && (lowContrast || (hasSettledSamples
+                    && DidMapMoveBetweenSamples(sampleBefore, settledSamples, motionThreshold)));
                 if (settleStatus == DragSettleStatus.NoMotion)
                 {
                     noMotionAfterDrag = true;
@@ -350,8 +370,8 @@ internal sealed class MapDragExecutor
                 else
                 {
                     if (canSkipLocateBeforePostZoom is not null && stableFrame is not null
-                        && ShouldSkipPostZoomLocate(settleStatus, hasSample && DidMapMoveBetweenSamples(sampleBefore, settledSamples, motionThreshold),
-                            sampleIsFlat || IsMapSampleFlat(settledSamples, MapSampleThreshold(10, isUndergroundDarkened)), predictedTargetIsSafe: true)
+                        && ShouldSkipPostZoomLocate(settleStatus, motionDetected && hasSettledSamples,
+                            lowContrast || IsMapSampleFlat(settledSamples, LowContrastRange), predictedTargetIsSafe: true)
                         && IsClearDragLanding(stableFrame))
                     {
                         var occlusions = BigMapDynamicOcclusionDetector.DetectFrame(stableFrame.SrcMat);
@@ -365,21 +385,27 @@ internal sealed class MapDragExecutor
                     }
 
                     double strictOneNnMaxDist = Math.Max(220.0, rawExpectedWorldDist * 0.25);
-                    double remAfterPredPx = double.PositiveInfinity;
-                    if (finalTargetWorld is Point2f ftTarget)
+                    double remainingWorld = finalTargetWorld is Point2f target
+                        ? predictedCenter.DistanceTo(target) : double.PositiveInfinity;
+                    double remAfterPredPx = remainingWorld * _effectiveMapScaleFactor / effectiveZoom;
+                    allowDeadReckonNow = CanUseBlindDrag(canDeadReckon, isUndergroundDarkened,
+                        motionDetected || motionUnknown, finalTargetWorld.HasValue, remAfterPredPx, remainingWorld);
+                    if (allowDeadReckonNow)
                     {
-                        double dx = (ftTarget.X - predictedCenter.X) * _effectiveMapScaleFactor / effectiveZoom;
-                        double dy = (ftTarget.Y - predictedCenter.Y) * _effectiveMapScaleFactor / effectiveZoom;
-                        remAfterPredPx = Math.Sqrt(dx * dx + dy * dy);
+                        using var freshFrame = stableFrame is null ? _runtime.CaptureToRectArea() : null;
+                        using var popupClose = (stableFrame ?? freshFrame!).Find(_assets.MapCloseButtonWhiteRo);
+                        if (popupClose.IsExist())
+                        {
+                            await DismissBlockingPopupAsync();
+                            probe?.RecordDrag();
+                            return new DragStepOutcome(false, true, true, currentCenter, rawExpectedWorldDist,
+                                0, 0, 1.0, startPt);
+                        }
                     }
 
-                    bool allowDeadReckonNow = canDeadReckon
-                                              && isTeyvatMap
-                                              && finalTargetWorld is Point2f ft
-                                              && Math.Sqrt(Math.Pow(predictedCenter.X - ft.X, 2) + Math.Pow(predictedCenter.Y - ft.Y, 2)) > 450.0;
                     bool requestRect = !allowDeadReckonNow && (preferRectOnEnd || remAfterPredPx < 1150.0);
 
-                    var locateResult = locateCenterWithPrior(
+                    locateResult = locateCenterWithPrior(
                         mapName,
                         predictedCenter,
                         priorRadius,
@@ -390,15 +416,17 @@ internal sealed class MapDragExecutor
                         stableFrame);
 
                     if ((!isUndergroundDarkened || locateResult.Found)
-                        && !locateResult.UsedDeadReckon && hasSettledSamples && !sampleIsFlat)
+                        && !locateResult.UsedDeadReckon && hasSettledSamples)
                     {
                         Vec3b[] postLocateSamples = sampleMid;
                         bool mapMoved = false;
                         try
                         {
                             using var snapAfterLocate = _runtime.CaptureToRectArea();
-                            mapMoved = TryCaptureCentralMapSamples(snapAfterLocate.SrcMat, postLocateSamples)
-                                       && DidMapMoveBetweenSamples(settledSamples, postLocateSamples, motionThreshold);
+                            mapMoved = TryCaptureDragSamples(snapAfterLocate.SrcMat, postLocateSamples, lowContrast)
+                                       && (lowContrast
+                                           ? DidLowContrastMapMove(settledSamples, postLocateSamples, isUndergroundDarkened)
+                                           : DidMapMoveBetweenSamples(settledSamples, postLocateSamples, motionThreshold));
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
                         {
@@ -408,15 +436,15 @@ internal sealed class MapDragExecutor
                         if (mapMoved)
                         {
                             _logger.LogDebug(
-                                "[GeminiDrag] 定位期间画布仍在移动(close={Close}/12)，等待彻底停稳后重定位",
-                                CountCloseMapSamples(settledSamples, postLocateSamples, motionThreshold));
-                            var (_, retryFrame, _) = await WaitDragSettleAsync(
+                                "[GeminiDrag] 定位期间画布仍在移动，等待彻底停稳后重定位");
+                            var (_, retryFrame, _, _) = await WaitDragSettleAsync(
                                 sampleBefore: null,
                                 expectMotion: false,
                                 minSettleMs: _delays.DragMinSettleShortMs,
                                 stableTimeoutMs: dragStableTimeoutMs,
                                 settledSamplesOut: settledSamples,
                                 initialPrevSamples: postLocateSamples,
+                                lowContrast: lowContrast,
                                 isUndergroundDarkened: isUndergroundDarkened);
                             using var stableRetryFrame = retryFrame;
                             locateResult = locateCenterWithPrior(
@@ -425,17 +453,15 @@ internal sealed class MapDragExecutor
                                 priorRadius,
                                 currentZoom,
                                 strictOneNnMaxDist,
-                                false,
+                                allowDeadReckonNow,
                                 requestRect,
                                 stableRetryFrame);
                         }
                     }
 
-                    locateFailed = !locateResult.Found;
-                    usedDeadReckon = locateResult.UsedDeadReckon;
-                    recognizedCenter = usedDeadReckon ? predictedCenter : locateResult.Center;
-                    verifiedRect = usedDeadReckon ? default : locateResult.VerifiedRect;
-                    settledOcclusions = locateResult.Occlusions;
+                    lowContrastLanding = hasSettledSamples
+                        ? IsSampleRangeWithin(settledSamples, settledSamples.Length, LowContrastRange)
+                        : lowContrast;
 
                     await HoldBrakeAsync(dragEndTick);
                 }
@@ -455,8 +481,8 @@ internal sealed class MapDragExecutor
             if (noMotionAfterDrag)
             {
                 _logger.LogWarning(
-                    "[GeminiDrag] 拖后画面无变化（12点采样未动），跳过识别并拉黑起点({SX:0},{SY:0})重选跑道",
-                    startPt.X, startPt.Y);
+                    "[GeminiDrag] 拖后画面无变化（{Samples}点采样未动），跳过识别并拉黑起点({SX:0},{SY:0})重选跑道",
+                    sampleBefore.Length, startPt.X, startPt.Y);
             }
 
             probe?.RecordDrag();
@@ -473,18 +499,26 @@ internal sealed class MapDragExecutor
                 startPt);
         }
 
-        if (locateFailed)
+        // 计算实测位移；定位器返回的预测值也由此处统一判定能否采信。
+        var recognizedCenter = locateResult.Center;
+        double actualDx = recognizedCenter.X - currentCenter.X;
+        double actualDy = recognizedCenter.Y - currentCenter.Y;
+        double actualWorldDist = Math.Sqrt(actualDx * actualDx + actualDy * actualDy);
+        double ratio = rawExpectedWorldDist > 1e-3 ? actualWorldDist / rawExpectedWorldDist : 0;
+        double cosine = (rawExpectedWorldDist <= 1 || actualWorldDist <= 1)
+            ? 1.0
+            : (rawExpectedWorldDx * actualDx + rawExpectedWorldDy * actualDy) / (rawExpectedWorldDist * actualWorldDist);
+        double jumpFromPred = recognizedCenter.DistanceTo(predictedCenter);
+        var locationStatus = ClassifyDragLocation(locateResult, allowDeadReckonNow, isTeyvatMap, lowContrastLanding,
+            rawExpectedWorldDist, actualWorldDist, ratio, cosine, jumpFromPred);
+        if (locationStatus == DragLocationStatus.DeadReckon)
         {
-            throw new MapPositionNotRecognizedException("大地图特征点匹配识别位置失败");
-        }
-
-        if (usedDeadReckon)
-        {
-            double deadDx = predictedCenter.X - currentCenter.X;
-            double deadDy = predictedCenter.Y - currentCenter.Y;
-            double deadDist = Math.Sqrt(deadDx * deadDx + deadDy * deadDy);
+            double deadDist = predictedCenter.DistanceTo(currentCenter);
             double deadRatio = rawExpectedWorldDist > 1e-3 ? deadDist / rawExpectedWorldDist : 0;
             probe?.RecordDrag();
+            _logger.LogDebug(
+                "[GeminiDrag] 单段定位未通过，采信预测中心(found={Found},dist={Dist:0},ratio={Ratio:0.00},cos={Cos:0.00})",
+                locateResult.Found && !locateResult.UsedDeadReckon, jumpFromPred, ratio, cosine);
 
             return new DragStepOutcome(
                 true,
@@ -497,22 +531,10 @@ internal sealed class MapDragExecutor
                 1.0,
                 startPt,
                 UsedDeadReckon: true,
-                Occlusions: settledOcclusions);
+                Occlusions: locateResult.Occlusions);
         }
 
-        // 5. 计算真实世界位移与方向余弦
-        double actualDx = recognizedCenter.X - currentCenter.X;
-        double actualDy = recognizedCenter.Y - currentCenter.Y;
-        double actualWorldDist = Math.Sqrt(actualDx * actualDx + actualDy * actualDy);
-        double ratio = rawExpectedWorldDist > 1e-3 ? actualWorldDist / rawExpectedWorldDist : 0;
-        double cosine = (rawExpectedWorldDist <= 1 || actualWorldDist <= 1)
-            ? 1.0
-            : (rawExpectedWorldDx * actualDx + rawExpectedWorldDy * actualDy) / (rawExpectedWorldDist * actualWorldDist);
-
-        // 6. 精确判定拖动是否未生效
-        bool isZeroMove = (actualWorldDist < 35 && rawExpectedWorldDist > 180)
-                          || (rawExpectedWorldDist > 600 && ratio < 0.05 && actualWorldDist < 120);
-        if (isZeroMove)
+        if (locationStatus == DragLocationStatus.NoMotion)
         {
             _logger.LogWarning(
                 "[GeminiDrag] 拖动未生效（实测位移 {Actual:0}, ratio={Ratio:0.000}, 期望 {Exp:0}），拉黑起点({SX:0},{SY:0})重选跑道",
@@ -530,26 +552,15 @@ internal sealed class MapDragExecutor
                 ratio,
                 cosine,
                 startPt,
-                Occlusions: settledOcclusions);
+                Occlusions: locateResult.Occlusions);
         }
 
-        // 7. 异常跳变拦截（基于仿射预测中心比较，杜绝误判或 1-NN 幻觉）
-        double jumpFromPred = Math.Sqrt(
-            Math.Pow(recognizedCenter.X - predictedCenter.X, 2) +
-            Math.Pow(recognizedCenter.Y - predictedCenter.Y, 2));
-        double maxJumpDist = isTeyvatMap
-            ? Math.Max(350, rawExpectedWorldDist * 0.45)
-            : Math.Max(350, rawExpectedWorldDist * 0.85);
-        double maxRatio = isTeyvatMap ? 1.25 : 1.65;
-        bool isAnomaly = jumpFromPred > maxJumpDist
-                         || (rawExpectedWorldDist > 600 && (ratio > maxRatio || (actualWorldDist > 120 && cosine < 0.65)));
-
-        if (isAnomaly)
+        if (locationStatus != DragLocationStatus.Located)
         {
             probe?.RecordDrag();
-
-            throw new MapPositionNotRecognizedException(
-                $"拖动后定位坐标异常跳跃(dist={jumpFromPred:0}, ratio={ratio:0.00}, cos={cosine:0.00})");
+            throw new MapPositionNotRecognizedException(locationStatus == DragLocationStatus.Missing
+                ? "大地图特征点匹配识别位置失败"
+                : $"拖动后定位坐标异常跳跃(dist={jumpFromPred:0}, ratio={ratio:0.00}, cos={cosine:0.00})");
         }
 
         // 8. 正常有效移动：分地图与缩放档 EMA 自校准仿射斜率
@@ -595,8 +606,39 @@ internal sealed class MapDragExecutor
             cosine,
             startPt,
             UsedDeadReckon: false,
-            VerifiedRect: verifiedRect,
-            Occlusions: settledOcclusions);
+            VerifiedRect: locateResult.VerifiedRect,
+            Occlusions: locateResult.Occlusions);
+    }
+
+    internal static bool CanUseBlindDrag(bool canDeadReckon, bool isUndergroundDarkened, bool movedOrUnknown,
+        bool hasTarget, double remainingPx, double remainingWorld)
+        => canDeadReckon && !isUndergroundDarkened && movedOrUnknown && hasTarget
+            && remainingPx >= 350 && remainingWorld > 450;
+
+    internal static DragLocationStatus ClassifyDragLocation(DragLocateResult result, bool allowDeadReckon,
+        bool isTeyvatMap, bool lowContrast, double expectedDist, double actualDist, double ratio, double cosine, double jumpFromPred)
+    {
+        if (!result.Found || result.UsedDeadReckon)
+        {
+            return allowDeadReckon ? DragLocationStatus.DeadReckon : DragLocationStatus.Missing;
+        }
+
+        if ((actualDist < 35 && expectedDist > 180) || (expectedDist > 600 && ratio < 0.05 && actualDist < 120))
+        {
+            return DragLocationStatus.NoMotion;
+        }
+
+        if (result.UsedLocal && !lowContrast && ratio < 0.48 && cosine > 0.30)
+        {
+            return DragLocationStatus.Located;
+        }
+
+        double maxJumpDist = Math.Max(350, expectedDist * (isTeyvatMap ? 0.45 : 0.85));
+        double maxRatio = isTeyvatMap ? 1.25 : 1.65;
+        bool isAnomaly = jumpFromPred > maxJumpDist
+            || (expectedDist > 600 && (ratio > maxRatio || (actualDist > 120 && cosine < 0.65)));
+        return !isAnomaly ? DragLocationStatus.Located
+            : allowDeadReckon ? DragLocationStatus.DeadReckon : DragLocationStatus.Anomaly;
     }
 
     internal static bool ShouldSkipPostZoomLocate(
@@ -729,16 +771,51 @@ internal sealed class MapDragExecutor
     internal static int MapSampleThreshold(int groundThreshold, bool isUndergroundDarkened)
         => isUndergroundDarkened ? Math.Max(1, (int)(groundThreshold / UndergroundMapPositioning.BrightenGain)) : groundThreshold;
 
-    internal static bool IsMapSampleFlat(ReadOnlySpan<Vec3b> samples, int maxRange = 10)
+    internal static bool TryCaptureLowContrastMapSamples(Mat srcMat, Span<Vec3b> dst)
     {
-        if (samples.Length < MapSamplePointCount)
+        if (srcMat is null || srcMat.Empty() || srcMat.Cols < 200 || srcMat.Rows < 200 || dst.Length < LowContrastSamplePointCount)
+        {
+            return false;
+        }
+
+        const int columns = 8;
+        const int rows = 6;
+        for (int row = 0; row < rows; row++)
+        {
+            int y = (int)(srcMat.Rows * (0.22 + row * (0.56 / (rows - 1))));
+            for (int col = 0; col < columns; col++)
+            {
+                int x = (int)(srcMat.Cols * (0.20 + col * (0.60 / (columns - 1))));
+                dst[row * columns + col] = srcMat.At<Vec3b>(y, x);
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryCaptureDragSamples(Mat frame, Span<Vec3b> dst, bool lowContrast)
+        => lowContrast ? TryCaptureLowContrastMapSamples(frame, dst) : TryCaptureCentralMapSamples(frame, dst);
+
+    internal static bool DidLowContrastMapMove(ReadOnlySpan<Vec3b> before, ReadOnlySpan<Vec3b> after, bool isUndergroundDarkened)
+        => before.Length >= LowContrastSamplePointCount && after.Length >= LowContrastSamplePointCount
+            && CountCloseSamples(before, after, MapSampleThreshold(2, isUndergroundDarkened), LowContrastSamplePointCount) <= 36;
+
+    internal static bool IsLowContrastMapStable(ReadOnlySpan<Vec3b> before, ReadOnlySpan<Vec3b> after)
+        => CountCloseSamples(before, after, 2, LowContrastSamplePointCount) >= 46;
+
+    internal static bool IsMapSampleFlat(ReadOnlySpan<Vec3b> samples, int maxRange = 10)
+        => IsSampleRangeWithin(samples, MapSamplePointCount, maxRange);
+
+    internal static bool IsSampleRangeWithin(ReadOnlySpan<Vec3b> samples, int count, int maxRange)
+    {
+        if (samples.Length < count)
         {
             return false;
         }
 
         byte min0 = 255, min1 = 255, min2 = 255;
         byte max0 = 0, max1 = 0, max2 = 0;
-        for (int i = 0; i < MapSamplePointCount; i++)
+        for (int i = 0; i < count; i++)
         {
             var s = samples[i];
             if (s.Item0 < min0) min0 = s.Item0;
@@ -767,14 +844,17 @@ internal sealed class MapDragExecutor
            && CountCloseMapSamples(before, after, maxChannelDiff) <= maxCloseSamplesForMotion;
 
     internal static int CountCloseMapSamples(ReadOnlySpan<Vec3b> a, ReadOnlySpan<Vec3b> b, int maxChannelDiff)
+        => CountCloseSamples(a, b, maxChannelDiff, MapSamplePointCount);
+
+    private static int CountCloseSamples(ReadOnlySpan<Vec3b> a, ReadOnlySpan<Vec3b> b, int maxChannelDiff, int count)
     {
-        if (a.Length < MapSamplePointCount || b.Length < MapSamplePointCount)
+        if (a.Length < count || b.Length < count)
         {
             return 0;
         }
 
         int closeCount = 0;
-        for (int i = 0; i < MapSamplePointCount; i++)
+        for (int i = 0; i < count; i++)
         {
             if (Math.Abs(a[i].Item0 - b[i].Item0) <= maxChannelDiff
                 && Math.Abs(a[i].Item1 - b[i].Item1) <= maxChannelDiff
@@ -787,31 +867,33 @@ internal sealed class MapDragExecutor
         return closeCount;
     }
 
-    private async Task<(DragSettleStatus Status, ImageRegion? Frame, bool HasSamples)> WaitDragSettleAsync(
+    private async Task<(DragSettleStatus Status, ImageRegion? Frame, bool HasSamples, bool Moved)> WaitDragSettleAsync(
         Vec3b[]? sampleBefore,
         bool expectMotion,
         int minSettleMs,
         int stableTimeoutMs,
         Vec3b[] settledSamplesOut,
         Vec3b[]? initialPrevSamples = null,
+        bool lowContrast = false,
         bool isUndergroundDarkened = false)
     {
         int motionThreshold = MapSampleThreshold(3, isUndergroundDarkened);
         int settleThreshold = MapSampleThreshold(2, isUndergroundDarkened);
         long lastMotionTick = Stopwatch.GetTimestamp();
-        var curSamples = new Vec3b[MapSamplePointCount];
-        var prevSamples = new Vec3b[MapSamplePointCount];
+        int sampleCount = lowContrast ? LowContrastSamplePointCount : MapSamplePointCount;
+        var curSamples = new Vec3b[sampleCount];
+        var prevSamples = new Vec3b[sampleCount];
         bool hasPrev = false;
-        if (initialPrevSamples is { Length: >= MapSamplePointCount })
+        if (initialPrevSamples is not null && initialPrevSamples.Length >= sampleCount)
         {
-            Array.Copy(initialPrevSamples, prevSamples, MapSamplePointCount);
+            Array.Copy(initialPrevSamples, prevSamples, sampleCount);
             hasPrev = true;
         }
 
         // 阶段 A：确认拖动已真实触发画面滚动，避免快拖结束首帧尚未刷新就被判稳定
+        bool motionDetected = false;
         if (expectMotion && sampleBefore is not null)
         {
-            bool motionDetected = false;
             long motionDeadline = Environment.TickCount64 + _delays.DragMotionWaitMs;
             while (Environment.TickCount64 < motionDeadline)
             {
@@ -819,11 +901,13 @@ internal sealed class MapDragExecutor
                 try
                 {
                     using var ra = _runtime.CaptureToRectArea();
-                    if (TryCaptureCentralMapSamples(ra.SrcMat, curSamples)
-                        && !AreMapSamplesClose(curSamples, sampleBefore, motionThreshold))
+                    if (TryCaptureDragSamples(ra.SrcMat, curSamples, lowContrast)
+                        && (lowContrast
+                            ? DidLowContrastMapMove(sampleBefore, curSamples, isUndergroundDarkened)
+                            : !AreMapSamplesClose(curSamples, sampleBefore, motionThreshold)))
                     {
                         lastMotionTick = Stopwatch.GetTimestamp();
-                        Array.Copy(curSamples, prevSamples, MapSamplePointCount);
+                        Array.Copy(curSamples, prevSamples, sampleCount);
                         hasPrev = true;
                         motionDetected = true;
                         break;
@@ -839,7 +923,7 @@ internal sealed class MapDragExecutor
 
             if (!motionDetected)
             {
-                return (DragSettleStatus.NoMotion, null, false);
+                return (DragSettleStatus.NoMotion, null, false, false);
             }
         }
 
@@ -862,17 +946,19 @@ internal sealed class MapDragExecutor
             {
                 ra = _runtime.CaptureToRectArea();
                 using var scaleBtn = ra.Find(_assets.MapScaleButtonRo);
-                if (scaleBtn.IsExist() && TryCaptureCentralMapSamples(ra.SrcMat, curSamples))
+                if (scaleBtn.IsExist() && TryCaptureDragSamples(ra.SrcMat, curSamples, lowContrast))
                 {
-                    if (hasPrev && AreMapSamplesClose(curSamples, prevSamples, settleThreshold))
+                    if (hasPrev && (lowContrast
+                        ? IsLowContrastMapStable(curSamples, prevSamples)
+                        : AreMapSamplesClose(curSamples, prevSamples, settleThreshold)))
                     {
                         if (++hits >= requiredHits
                             && Stopwatch.GetElapsedTime(lastMotionTick).TotalMilliseconds >= minSettleMs)
                         {
-                            Array.Copy(curSamples, settledSamplesOut, MapSamplePointCount);
+                            Array.Copy(curSamples, settledSamplesOut, sampleCount);
                             var settled = ra;
                             ra = null;
-                            return (DragSettleStatus.Settled, settled, true);
+                            return (DragSettleStatus.Settled, settled, true, motionDetected);
                         }
                     }
                     else
@@ -881,7 +967,7 @@ internal sealed class MapDragExecutor
                         lastMotionTick = Stopwatch.GetTimestamp();
                     }
 
-                    Array.Copy(curSamples, prevSamples, MapSamplePointCount);
+                    Array.Copy(curSamples, prevSamples, sampleCount);
                     hasPrev = true;
                 }
                 else
@@ -904,9 +990,9 @@ internal sealed class MapDragExecutor
 
         if (hasPrev)
         {
-            Array.Copy(prevSamples, settledSamplesOut, MapSamplePointCount);
+            Array.Copy(prevSamples, settledSamplesOut, sampleCount);
         }
 
-        return (DragSettleStatus.TimedOut, null, hasPrev);
+        return (DragSettleStatus.TimedOut, null, hasPrev, motionDetected);
     }
 }

@@ -38,6 +38,9 @@ public sealed partial class GeminiTeleportSettingsViewModel : ObservableObject
     private bool _allowDragOutsideWindow;
 
     [ObservableProperty]
+    private bool _useFastOpenMap;
+
+    [ObservableProperty]
     private bool _debugProbeMode;
 
     public GeminiTeleportSettingsViewModel(IPluginContext plugin)
@@ -110,6 +113,7 @@ public sealed partial class GeminiTeleportSettingsViewModel : ObservableObject
             EnableWheelZoom = settings.EnableWheelZoom;
             WheelZoomMaxDelta = settings.WheelZoomMaxDelta;
             AllowDragOutsideWindow = settings.AllowDragOutsideWindow;
+            UseFastOpenMap = settings.UseFastOpenMap;
             DebugProbeMode = settings.DebugProbeMode;
         }
         finally
@@ -130,6 +134,7 @@ public sealed partial class GeminiTeleportSettingsViewModel : ObservableObject
             EnableWheelZoom = EnableWheelZoom,
             WheelZoomMaxDelta = WheelZoomMaxDelta,
             AllowDragOutsideWindow = AllowDragOutsideWindow,
+            UseFastOpenMap = UseFastOpenMap,
             DebugProbeMode = DebugProbeMode,
             CostModelVersion = _costWeightsSnapshot.CostModelVersion,
             CostSwitchAreaMs = _costWeightsSnapshot.CostSwitchAreaMs,

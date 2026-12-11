@@ -178,6 +178,20 @@
                              IsChecked="{Binding AllowDragOutsideWindow, Mode=TwoWay}" />
         </Grid>
 
+        <Grid Style="{StaticResource ParameterRow}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
+                <ui:TextBlock FontTypography="Body" Text="启用快速开图(需要强劲电脑)" />
+                <TextBlock Style="{StaticResource ParameterDescription}" Text="开启时开图改用双开图操作，不建议性能较弱的电脑开启，若遇报错请关闭。" />
+            </StackPanel>
+            <ui:ToggleSwitch Grid.Column="1"
+                             VerticalAlignment="Center"
+                             IsChecked="{Binding UseFastOpenMap, Mode=TwoWay}" />
+        </Grid>
+
         <!-- Debug 日志 -->
         <ui:TextBlock Margin="0,14,0,4" FontTypography="BodyStrong" Text="Debug 调试日志" />
 

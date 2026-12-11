@@ -20,6 +20,7 @@ public sealed class GeminiTeleportSettings
     public const bool DefaultEnableWheelZoom = true;
     public const double DefaultWheelZoomMaxDelta = 1.1d;
     public const bool DefaultAllowDragOutsideWindow = true;
+    public const bool DefaultUseFastOpenMap = false;
     public const int DefaultCompletionPollIntervalMilliseconds = 200;
     public const bool DefaultDebugProbeMode = true;
 
@@ -66,6 +67,9 @@ public sealed class GeminiTeleportSettings
 
     /// <summary>允许拖动地图时鼠标超出游戏窗口（最高到当前显示器安全边界，窗口模式下可拉长单步跑道）。</summary>
     public bool AllowDragOutsideWindow { get; set; } = DefaultAllowDragOutsideWindow;
+
+    /// <summary>使用聊天框、点击小地图和打开地图键的组合动作快速打开大地图，默认关闭。</summary>
+    public bool UseFastOpenMap { get; set; } = DefaultUseFastOpenMap;
 
     /// <summary>Debug 日志模式开关：开启后在每次传送结束时于日志输出 [GeminiProbe] 耗时与路径摘要，不写入本地探测文件。</summary>
     public bool DebugProbeMode { get; set; } = DefaultDebugProbeMode;
@@ -123,6 +127,7 @@ public sealed class GeminiTeleportSettings
             EnableWheelZoom = EnableWheelZoom,
             WheelZoomMaxDelta = ClampFinite(WheelZoomMaxDelta, 0.1d, 2.5d, DefaultWheelZoomMaxDelta),
             AllowDragOutsideWindow = AllowDragOutsideWindow,
+            UseFastOpenMap = UseFastOpenMap,
             DebugProbeMode = DebugProbeMode,
             CostModelVersion = CurrentCostModelVersion,
             CostSwitchAreaMs = needMigrate

@@ -247,7 +247,7 @@ public sealed class GeminiTpTask : ITpTask
         int retryCount, string? mapName, bool capturePreOpenMiniMap, Action<ImageRegion, double?>? onOpened = null)
     {
         _ct.ThrowIfCancellationRequested();
-        var diagnostics = new BigMapOpenDiagnostics();
+        var diagnostics = new BigMapOpenDiagnostics(_settings.UseFastOpenMap);
         Task<MiniMapLocateResult?>? preOpenTask = null;
         string probeMapName = string.IsNullOrWhiteSpace(mapName) ? MapTypes.Teyvat.ToString() : mapName;
         if (probeMapName == nameof(MapTypes.Teyvat))
@@ -322,7 +322,7 @@ public sealed class GeminiTpTask : ITpTask
 
     public async Task CheckInBigMapUi(string? mapName = null)
     {
-        var diagnostics = new BigMapOpenDiagnostics();
+        var diagnostics = new BigMapOpenDiagnostics(_settings.UseFastOpenMap);
         await CheckInBigMapUiInternal(0, mapName, diagnostics);
         diagnostics.Log(_logger, _ct);
     }
@@ -373,87 +373,91 @@ public sealed class GeminiTpTask : ITpTask
     }
 
     public async Task MoveMapTo(double x, double y, string mapName, double finalZoomLevel = 2)
+        => await MoveMapToVerifiedAsync(x, y, mapName, finalZoomLevel);
+
+    private async Task<(Point2f Center, double Zoom, Rect Rect, DynamicBigMapOcclusions? Occlusions)> MoveMapToVerifiedAsync(
+        double x, double y, string mapName, double finalZoomLevel)
     {
-        double currentZoom = ReadCurrentZoomLevel();
-        var initialLocation = LocateBigMapCenter(mapName, priorCenter: null, priorRadius: 0);
-        Point2f center = initialLocation.Center;
-        DynamicBigMapOcclusions? currentOcclusions = initialLocation.Occlusions;
+        await EnsureBigMapInputReadyAsync();
+        if (mapName == nameof(MapTypes.Teyvat))
+        {
+            await EnsureGroundLayerAsync();
+        }
+
+        DynamicBigMapOcclusions? occlusions = null;
+        var (center, rect, _, zoom) = await LocateInitialBigMapCenterWithRecoveryAsync(
+            mapName, x, y, ReadCurrentZoomLevel(), updateOcclusions: snapshot => occlusions = snapshot);
+        if (rect is Rect initialViewport)
+        {
+            center = new Point2f(initialViewport.X + initialViewport.Width / 2f, initialViewport.Y + initialViewport.Height / 2f);
+        }
+
         double targetZoom = Math.Clamp(finalZoomLevel, 1.0, 6.0);
+        var input = BuildDragPlanInput(mapName, null, center, zoom, x, y, targetZoom, occlusions);
+        var plan = TeleportPathPlanner.PlanMapMove(input, targetZoom).Chosen;
+        _logger.LogDebug("[GeminiPlan] 选中={Desc} 预估={Est:0}ms", plan.Description, plan.EstimatedMs);
 
-        if (_tpConfig.MapZoomEnabled && Math.Abs(currentZoom - targetZoom) > _tpConfig.PrecisionThreshold)
-        {
-            double effZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
-            double needPx = _effectiveMapScaleFactor * Math.Sqrt(Math.Pow(x - center.X, 2) + Math.Pow(y - center.Y, 2)) / effZoom;
-            if (needPx > 900 && _settings.MaxZoomLevel > currentZoom + 0.2)
-            {
-                currentOcclusions = null;
-                await EnsureBigMapInputReadyAsync();
-                currentZoom = await _zoomExecutor.AdjustZoomAsync(currentZoom, _settings.MaxZoomLevel, ReadCurrentZoomLevel);
-            }
-        }
-
-        var failedStarts = new List<Point2d>();
-        int maxIter = Math.Max(8, _tpConfig.MaxIterations);
-        int zeroMoveCount = 0;
-
-        for (int iter = 0; iter < maxIter; iter++)
-        {
-            double effZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
-            double distPx = _effectiveMapScaleFactor * Math.Sqrt(Math.Pow(x - center.X, 2) + Math.Pow(y - center.Y, 2)) / effZoom;
-            if (distPx < 200)
-            {
-                break;
-            }
-
-            await EnsureBigMapInputReadyAsync();
-            var outcome = await _dragExecutor.ExecuteDragStepAsync(
-                iter,
-                mapName,
-                country: null,
-                center,
-                currentZoom,
-                x - center.X,
-                y - center.Y,
-                failedStarts,
-                LocateCenterForDrag,
-                currentOcclusions: currentOcclusions ?? _dragExecutor.CaptureCurrentOcclusions(_captureRect.Width, _captureRect.Height));
-            currentOcclusions = outcome.Occlusions;
-
-            if (outcome.ZeroMoveDetected)
-            {
-                failedStarts.Add(outcome.Start1080P);
-                if (++zeroMoveCount > 3)
-                {
-                    throw new Exception("多次拖动地图未生效，移动失败");
-                }
-
-                continue;
-            }
-
-            zeroMoveCount = 0;
-            center = outcome.NewCenter;
-        }
-
-        if (_tpConfig.MapZoomEnabled && Math.Abs(currentZoom - targetZoom) > _tpConfig.PrecisionThreshold)
+        int segments = plan.DragSegments;
+        if (plan.FirstTravelZoom is double travelZoom)
         {
             await EnsureBigMapInputReadyAsync();
-            await _zoomExecutor.AdjustZoomAsync(currentZoom, targetZoom, ReadCurrentZoomLevel);
+            zoom = await _zoomExecutor.AdjustZoomAsync(zoom, travelZoom, ReadCurrentZoomLevel);
+            rect = null;
+            var located = LocateCenterForDrag(mapName, center, 600, zoom, 220,
+                allowDeadReckon: false, preferRect: true, settledFrame: null);
+            occlusions = located.Occlusions;
+            if (located.Found)
+            {
+                center = located.Center;
+                rect = located.VerifiedRect != default ? located.VerifiedRect : null;
+            }
+
+            segments = TeleportPathPlanner.EstimateRemainingDragSegments(
+                input with { CurrentCenter = center, CurrentZoom = zoom, InitialOcclusions = occlusions }, plan.FinalZoom, moveToCenter: true);
         }
+
+        var landed = await RunDragLoopAsync(x, y, mapName, null, center, zoom, plan.FinalZoom, segments,
+            probe: null, lastAreaSwitch: null, occlusions, forceFirstDrag: false, allowPostZoomLocateSkip: false,
+            switchToGround: null, moveToCenter: true, initialRect: rect);
+        return (landed.Center, landed.Zoom,
+            landed.VerifiedRect ?? throw new MapPositionNotRecognizedException("移图结束后未取得有效视口"), landed.Occlusions);
     }
 
     public async Task ClickMapPoint(double x, double y, string mapName)
     {
-        await MoveMapTo(x, y, mapName);
-        int w;
-        int h;
-        using (var clickCapture = _runtime.CaptureToRectArea())
+        var (center, zoom, rect, occlusions) = await MoveMapToVerifiedAsync(x, y, mapName, 2);
+        await EnsureBigMapInputReadyAsync();
+        if (!IsPointInBigMapWindow(mapName, rect, x, y, null, ref occlusions))
         {
-            w = clickCapture.Width;
-            h = clickCapture.Height;
+            var failedStarts = new List<Point2d>();
+            rect = default;
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                var step = await _dragExecutor.ExecuteDragStepAsync(attempt, mapName, null, center, zoom,
+                    x - center.X, y - center.Y, failedStarts, LocateCenterForDrag,
+                    canDeadReckon: false, preferRectOnEnd: true, currentOcclusions: occlusions);
+                occlusions = step.Occlusions;
+                center = step.NewCenter;
+                if (step.ZeroMoveDetected)
+                {
+                    failedStarts.Add(step.Start1080P);
+                    continue;
+                }
+
+                rect = step.VerifiedRect != default ? step.VerifiedRect : GetBigMapRectInternal(mapName, center, zoom,
+                    out occlusions, maxAllowedZoom: zoom + _tpConfig.PrecisionThreshold);
+                break;
+            }
+
+            if (rect == default || !IsPointInBigMapWindow(mapName, rect, x, y, null, ref occlusions))
+            {
+                throw new RetryException("地图目标点不在安全点击区");
+            }
         }
 
-        await EnsureBigMapInputReadyAsync();
-        await FastInputHelper.FastClickCaptureAsync(_runtime, w, h, w / 2.0, h / 2.0, _delays.ClickPreDownMs, _delays.ClickHoldMs, _ct);
+        var (clickX, clickY) = ConvertToGameRegionPosition(mapName, rect, x, y);
+        await FastInputHelper.FastClickCaptureAsync(_runtime, _captureRect.Width, _captureRect.Height,
+            clickX, clickY, _delays.ClickPreDownMs, _delays.ClickHoldMs, _ct);
     }
 
     public async Task MouseClickAndMove(int x1, int y1, int x2, int y2)
@@ -990,45 +994,16 @@ public sealed class GeminiTpTask : ITpTask
             probe.MarkLocated();
 
             // 5. 耗时代价最短操作路径规划
-            var costParams = new CostModelParams(
-                _settings.CostSwitchAreaMs,
-                _settings.CostZoomSliderBaseMs,
-                _settings.CostZoomWheelBaseMs,
-                _settings.CostDragFixedMs,
-                _settings.CostDragMsPer100Px,
-                _settings.CostLocalLocateMs,
-                _settings.EnableWheelZoom,
-                _settings.WheelZoomMaxDelta,
-                MapZoomExecutor.CurrentWheelZoomPerNotch,
-                _delays,
-                MapDragExecutor.GetEfficiencyRatio(mapName, currentZoom),
-                _settings.CostSecondarySelectMs);
-
-            var (realCaptureRect, dragBoundsRect) = _dragExecutor.GetCurrentWindowAndDragBounds();
             var countryPositions = GetCalibratedCountryPositions();
-            var planInput = new PlanInput(
-                currentMap,
-                mapName,
-                currentCenter,
-                currentZoom,
-                x,
-                y,
-                country,
-                singleClickMaxZoom,
-                _settings.MaxZoomLevel,
-                _effectiveMapScaleFactor,
-                _tpConfig.PrecisionThreshold,
-                _tpConfig.MapZoomEnabled,
-                countryPositions,
-                costParams,
-                realCaptureRect,
-                dragBoundsRect,
-                _settings.AllowDragOutsideWindow,
-                secondarySelectMaxZoom,
-                canUseSecondarySelect,
-                latestOcclusions,
-                knownPlayerWorldPos,
-                EstimateViewportKeyPoints: isTeyvat ? EstimateTeyvatViewportKeyPoints : null);
+            var planInput = BuildDragPlanInput(mapName, country, currentCenter, currentZoom, x, y,
+                singleClickMaxZoom, latestOcclusions) with
+            {
+                CurrentMapName = currentMap,
+                CountryPositions = countryPositions,
+                SecondarySelectMaxZoom = secondarySelectMaxZoom,
+                CanUseSecondarySelect = canUseSecondarySelect,
+                KnownPlayerWorldPos = knownPlayerWorldPos,
+            };
 
             var planned = TeleportPathPlanner.PlanBestRoute(planInput);
             double effectiveClickMaxZoom = planned.Chosen.UseSecondarySelect
@@ -1120,6 +1095,14 @@ public sealed class GeminiTpTask : ITpTask
                 centerTrustedForGeomClick = false;
                 verifiedBigMapRect = null;
                 await EnsureBigMapInputReadyAsync();
+                int dragSegments = planned.Chosen.DragSegments;
+                if (currentZoom != planInput.CurrentZoom || currentCenter != planInput.CurrentCenter)
+                {
+                    dragSegments = TeleportPathPlanner.EstimateRemainingDragSegments(
+                        planInput with { CurrentCenter = currentCenter, CurrentZoom = currentZoom, InitialOcclusions = latestOcclusions },
+                        effectiveClickMaxZoom, moveToCenter: false);
+                }
+
                 (currentCenter, currentZoom, verifiedBigMapRect, latestOcclusions) = await RunDragLoopAsync(
                     x,
                     y,
@@ -1128,7 +1111,7 @@ public sealed class GeminiTpTask : ITpTask
                     currentCenter,
                     currentZoom,
                     effectiveClickMaxZoom,
-                    planned.Chosen.DragSegments,
+                    dragSegments,
                     probe,
                     lastAreaSwitch,
                     latestOcclusions,
@@ -1175,6 +1158,7 @@ public sealed class GeminiTpTask : ITpTask
             await _areaSwitchExecutor.EnsureDirectClickOrLocateReadyAsync(lastAreaSwitch);
 
             lastAreaSwitch = null;
+            var guardFailedStarts = new List<Point2d>();
             for (int guard = 0; guard < 3; guard++)
             {
                 if ((guard == 0 || !pendingGroundSwitch) && verifiedBigMapRect is Rect cachedRect
@@ -1298,7 +1282,7 @@ public sealed class GeminiTpTask : ITpTask
                         currentZoom,
                         x - currentCenter.X,
                         y - currentCenter.Y,
-                        [],
+                        guardFailedStarts,
                         LocateCenterForDrag,
                         probe,
                         finalTargetWorld: new Point2f((float)x, (float)y),
@@ -1307,6 +1291,11 @@ public sealed class GeminiTpTask : ITpTask
                         currentOcclusions: latestOcclusions ?? _dragExecutor.CaptureCurrentOcclusions(_captureRect.Width, _captureRect.Height));
 
                     latestOcclusions = guardDrag.Occlusions;
+                    if (guardDrag.ZeroMoveDetected)
+                    {
+                        guardFailedStarts.Add(guardDrag.Start1080P);
+                    }
+
                     if (guardDrag.Succeeded)
                     {
                         currentCenter = guardDrag.NewCenter;
@@ -1445,6 +1434,22 @@ public sealed class GeminiTpTask : ITpTask
         }
     }
 
+    private PlanInput BuildDragPlanInput(string mapName, string? country, Point2f center, double zoom,
+        double targetX, double targetY, double finalZoom, DynamicBigMapOcclusions? occlusions)
+    {
+        var costs = new CostModelParams(
+            _settings.CostSwitchAreaMs, _settings.CostZoomSliderBaseMs, _settings.CostZoomWheelBaseMs,
+            _settings.CostDragFixedMs, _settings.CostDragMsPer100Px, _settings.CostLocalLocateMs,
+            _settings.EnableWheelZoom, _settings.WheelZoomMaxDelta, MapZoomExecutor.CurrentWheelZoomPerNotch,
+            _delays, MapDragExecutor.GetEfficiencyRatio(mapName, zoom), _settings.CostSecondarySelectMs);
+        var (capture, dragBounds) = _dragExecutor.GetCurrentWindowAndDragBounds();
+        return new PlanInput(mapName, mapName, center, zoom, targetX, targetY, country, finalZoom,
+            _settings.MaxZoomLevel, _effectiveMapScaleFactor, _tpConfig.PrecisionThreshold, _tpConfig.MapZoomEnabled,
+            new Dictionary<string, double[]>(), costs, capture, dragBounds, _settings.AllowDragOutsideWindow,
+            InitialOcclusions: occlusions,
+            EstimateViewportKeyPoints: mapName == nameof(MapTypes.Teyvat) ? EstimateTeyvatViewportKeyPoints : null);
+    }
+
     private async Task<(Point2f Center, double Zoom, Rect? VerifiedRect, DynamicBigMapOcclusions? Occlusions)> RunDragLoopAsync(
         double targetX,
         double targetY,
@@ -1452,30 +1457,31 @@ public sealed class GeminiTpTask : ITpTask
         string? country,
         Point2f currentCenter,
         double currentZoom,
-        double clickMaxZoom,
+        double finalZoom,
         int plannedDragSegments,
-        TeleportProbeSession probe,
+        TeleportProbeSession? probe,
         AreaSwitchResult? lastAreaSwitch,
         DynamicBigMapOcclusions? currentOcclusions,
         bool forceFirstDrag,
         bool allowPostZoomLocateSkip,
-        Func<double, Task<double>>? switchToGround)
+        Func<double, Task<double>>? switchToGround,
+        bool moveToCenter = false,
+        Rect? initialRect = null)
     {
         allowPostZoomLocateSkip &= lastAreaSwitch is null && !forceFirstDrag;
         var failedStarts = new List<Point2d>();
         var triedRecoveryAreas = new HashSet<string>(StringComparer.Ordinal);
-        bool isTeyvatMap = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
-        int targetSegments = Math.Max(1, plannedDragSegments);
-        int maxEffectiveDrags = Math.Clamp(targetSegments + 2, 4, 7);
-        int maxIters = Math.Min(Math.Max(8, _tpConfig.MaxIterations), maxEffectiveDrags + 4);
-        int effectiveDragCount = 0;
-        int totalAnomalyCount = 0;
+        bool isTeyvatMap = mapName == nameof(MapTypes.Teyvat);
+        var progress = new DragProgress(plannedDragSegments, _tpConfig.MaxIterations);
         int zeroMoveStreak = 0;
-        int anomalyStreak = 0;
-        int darkStreak = 0;
-        int deadReckonStreak = 0;
+        int anomalyCount = 0;
+        int recoverySwitchCount = 0;
+        bool triedRecoveryZoom = false;
         bool zoomResyncedAfterScaleMismatch = false;
-        Rect? verifiedRect = null;
+        bool needsVerification = moveToCenter && initialRect is null;
+        bool verifyAtCurrentZoom = needsVerification;
+        double moveZoomTolerance = _tpConfig.PrecisionThreshold;
+        Rect? verifiedRect = initialRect;
         var finalTargetWorld = new Point2f((float)targetX, (float)targetY);
         Point2f dragPrior = currentCenter;
         double dragPriorRadius = 600;
@@ -1483,83 +1489,221 @@ public sealed class GeminiTpTask : ITpTask
         DragLocateResult LocateDrag(string map, Point2f prior, double radius, double zoom, double oneNnLimit,
             bool allowDeadReckon, bool preferRect, ImageRegion? frame)
         {
-            if (switchToGround is null)
-            {
-                return LocateCenterForDrag(map, prior, radius, zoom, oneNnLimit, allowDeadReckon, preferRect, frame);
-            }
-
             dragPrior = prior;
             dragPriorRadius = radius;
-            return LocateTeyvatUndergroundLive(prior, radius, "UndergroundBrighten_Drag", frame);
+            return switchToGround is null
+                ? LocateCenterForDrag(map, prior, radius, zoom, oneNnLimit, allowDeadReckon, preferRect, frame)
+                : LocateTeyvatUndergroundLive(prior, radius, "UndergroundBrighten_Drag", frame);
         }
 
         void UpdateOcclusions(DynamicBigMapOcclusions? occlusions) => currentOcclusions = occlusions;
-        bool IsTargetSafe() => IsPredictedPointSafelyClickable(
-            targetX, targetY, mapName, currentCenter, currentZoom, clickMaxZoom, country,
-            dynamicOcclusions: currentOcclusions, requireDynamicSnapshot: true);
 
-        bool TryRelocateForRecovery(out bool targetSafe)
+        bool HasArrived()
         {
-            targetSafe = false;
-            var located = TryLocateCenterFull(mapName, currentZoom, out var rect, includeRect: true, UpdateOcclusions);
-            if (located is not Point2f center || (isTeyvatMap && rect is null))
+            if (forceFirstDrag && progress.EffectiveDragCount == 0)
             {
                 return false;
             }
 
-            currentCenter = center;
-            if (rect is Rect validRect && IsQuickRectSafelyClickableAfterPostZoom(
-                    mapName, validRect, center, targetX, targetY, currentZoom, clickMaxZoom, country, currentOcclusions))
+            if (moveToCenter)
             {
-                verifiedRect = validRect;
-                targetSafe = true;
-            }
-            else
-            {
-                targetSafe = IsTargetSafe();
+                double travelPx = Distance(finalTargetWorld, currentCenter) * _effectiveMapScaleFactor
+                    / TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
+                double arrivalZoom = _tpConfig.MapZoomEnabled && Math.Abs(currentZoom - finalZoom) > moveZoomTolerance
+                    ? finalZoom : currentZoom;
+                return travelPx < TeleportPathPlanner.MoveTravelArrivalPx(mapName, currentZoom, arrivalZoom);
             }
 
-            return true;
+            return verifiedRect is Rect rect
+                ? IsQuickRectSafelyClickableAfterPostZoom(mapName, rect, currentCenter, targetX, targetY,
+                    currentZoom, finalZoom, country, currentOcclusions)
+                : IsPredictedPointSafelyClickable(targetX, targetY, mapName, currentCenter, currentZoom, finalZoom,
+                    country, dynamicOcclusions: currentOcclusions, requireDynamicSnapshot: true);
         }
 
-        async Task<bool> SwitchRecoveryAreaAsync()
+        void ClearPositionCache()
         {
-            var (jumpedCenter, jumpedZoom) = await ForceJumpToTargetAreaAsync(
-                targetX, targetY, mapName, probe, currentZoom, preferredCountry: country, triedAreas: triedRecoveryAreas);
+            verifiedRect = null;
             currentOcclusions = null;
-            currentZoom = jumpedZoom;
+            needsVerification = true;
+        }
 
-            double recoveryZoom = Math.Min(4.4, _settings.MaxZoomLevel);
-            if (isTeyvatMap && currentZoom < 3.8 && _tpConfig.MapZoomEnabled
-                && recoveryZoom > currentZoom + _tpConfig.PrecisionThreshold
-                && EstimateTeyvatViewportKeyPoints(finalTargetWorld, currentZoom) is < BigMapRegionMatcher.MinReliableTeyvatViewportKeyPoints)
+        bool TryVerifyPosition(Point2f? prior, bool constrainFullToPrior = true)
+        {
+            ClearPositionCache();
+            try
             {
-                currentZoom = await _zoomExecutor.AdjustZoomAsync(currentZoom, recoveryZoom, ReadCurrentZoomLevel, probe);
+                if (prior is Point2f hint)
+                {
+                    var hit = switchToGround is not null
+                        ? LocateTeyvatUndergroundLive(hint, dragPriorRadius, "UndergroundBrighten_Verify")
+                        : LocateCenterForDrag(mapName, hint, 600, currentZoom, 220,
+                            allowDeadReckon: false, preferRect: true, settledFrame: null);
+                    currentOcclusions = hit.Occlusions;
+                    if (hit.Found && !hit.UsedDeadReckon && hit.VerifiedRect != default)
+                    {
+                        verifiedRect = hit.VerifiedRect;
+                    }
+                }
+
+                if (verifiedRect is null && switchToGround is null)
+                {
+                    var center = TryLocateCenterFull(mapName, currentZoom, out var rect, updateOcclusions: UpdateOcclusions);
+                    if (center is Point2f measured && rect is Rect validRect
+                        && (!constrainFullToPrior || prior is null || Distance(measured, prior.Value) <= dragPriorRadius))
+                    {
+                        verifiedRect = validRect;
+                    }
+                }
+            }
+            catch (MapPositionNotRecognizedException ex)
+            {
+                _logger.LogDebug("[GeminiDrag] 真定位未通过: {Msg}", ex.Message);
             }
 
-            if (jumpedCenter is not Point2f center)
+            if (verifiedRect is not Rect confirmed)
             {
                 return false;
             }
 
-            currentCenter = TryLocateCenterLocal(mapName, center, 350, currentZoom, UpdateOcclusions) ?? center;
+            currentCenter = new Point2f(confirmed.X + confirmed.Width / 2f, confirmed.Y + confirmed.Height / 2f);
+            needsVerification = false;
+            progress.MarkVerified();
             return true;
         }
 
-        for (int iter = 0; iter < maxIters; iter++)
+        void RefreshPlan()
         {
-            bool canEarlyStop = deadReckonStreak == 0 && (iter > 0 || !forceFirstDrag);
-            if (canEarlyStop && IsTargetSafe())
+            var input = BuildDragPlanInput(mapName, country, currentCenter, currentZoom, targetX, targetY, finalZoom, currentOcclusions);
+            int remaining = TeleportPathPlanner.EstimateRemainingDragSegments(input, finalZoom, moveToCenter);
+            progress.Refresh(remaining);
+            failedStarts.Clear();
+            zeroMoveStreak = 0;
+        }
+
+        async Task ChangeZoomAsync(double targetZoom, double? maxAllowed = null)
+        {
+            ClearPositionCache();
+            await EnsureBigMapInputReadyAsync();
+            currentZoom = await _zoomExecutor.AdjustZoomAsync(currentZoom, targetZoom, ReadCurrentZoomLevel, probe,
+                moveCursorToCenterAfter: false, maxAllowedZoom: maxAllowed, isUndergroundDarkened: switchToGround is not null);
+        }
+
+        async Task VerifyOrRecoverAsync(Point2f prior, bool limitReached)
+        {
+            bool changedLayer = switchToGround is not null;
+            if (switchToGround is not null)
             {
-                break;
+                // 鼠标拖动已经结束，可以切回地上层重新定位。
+                currentZoom = await switchToGround(currentZoom);
+                switchToGround = null;
             }
 
-            if (effectiveDragCount >= maxEffectiveDrags)
+            bool zoomRecovered = false;
+            bool areaRecovered = false;
+            bool recovered = await ConfirmOrRecoverDragAnchorAsync(
+                () => TryVerifyPosition(prior) && (HasArrived() || (!limitReached && anomalyCount < 3)),
+                async () =>
+                {
+                    double widerZoom = Math.Min(_settings.MaxZoomLevel, Math.Max(currentZoom + 0.8, DisplayTpPointZoomLevel));
+                    if (triedRecoveryZoom || anomalyCount >= 3 || !_tpConfig.MapZoomEnabled
+                        || widerZoom <= currentZoom + _tpConfig.PrecisionThreshold)
+                    {
+                        return false;
+                    }
+
+                    triedRecoveryZoom = true;
+                    _logger.LogDebug("[GeminiDrag] 拉远视口恢复定位 {Old:0.00}->{New:0.00}", currentZoom, widerZoom);
+                    try
+                    {
+                        await ChangeZoomAsync(widerZoom);
+                    }
+                    catch (RetryException ex)
+                    {
+                        currentZoom = ReadCurrentZoomLevel(currentZoom);
+                        _logger.LogDebug("[GeminiDrag] 拉远视口未完成: {Msg}", ex.Message);
+                        return false;
+                    }
+
+                    zoomRecovered = TryVerifyPosition(prior);
+                    return zoomRecovered;
+                },
+                async () =>
+                {
+                    bool dark = IsMapScreenTooDark(mapName, customThreshold: null, out double brightness);
+                    while (recoverySwitchCount < 3 && (isTeyvatMap || recoverySwitchCount == 0))
+                    {
+                        recoverySwitchCount++;
+                        ClearPositionCache();
+                        _logger.LogDebug("[GeminiDrag] 切区恢复定位 (异常={Count}, 暗区={Dark}, 亮度={Brightness:0.0})",
+                            anomalyCount, dark, brightness);
+                        var (anchor, zoom) = await ForceJumpToTargetAreaAsync(
+                            targetX, targetY, mapName, probe, currentZoom, preferredCountry: country, triedAreas: triedRecoveryAreas);
+                        currentZoom = zoom;
+                        if (TryVerifyPosition(anchor, constrainFullToPrior: false))
+                        {
+                            areaRecovered = true;
+                            return true;
+                        }
+                    }
+
+                    return false;
+                });
+            if (!recovered)
             {
-                _logger.LogWarning(
-                    "[GeminiDrag] 有效拖动已达计划上限({Count}/{Max})，退出循环交由终检Rect校验",
-                    effectiveDragCount, maxEffectiveDrags);
-                break;
+                throw new MapPositionNotRecognizedException("多段拖动后无法确认大地图目标位置");
+            }
+
+            if (areaRecovered)
+            {
+                anomalyCount = 0;
+                triedRecoveryZoom = false;
+            }
+
+            if (changedLayer || zoomRecovered || areaRecovered)
+            {
+                RefreshPlan();
+            }
+            zeroMoveStreak = 0;
+        }
+
+        while (true)
+        {
+            _ct.ThrowIfCancellationRequested();
+            bool arrived = HasArrived();
+            bool limitReached = progress.IsExhausted;
+            if (arrived || limitReached || verifyAtCurrentZoom)
+            {
+                if (needsVerification || (moveToCenter && verifiedRect is null) || (limitReached && !arrived))
+                {
+                    await VerifyOrRecoverAsync(currentCenter, limitReached);
+                    arrived = HasArrived();
+                }
+
+                if (verifyAtCurrentZoom)
+                {
+                    verifyAtCurrentZoom = false;
+                    RefreshPlan();
+                }
+
+                if (arrived)
+                {
+                    if (moveToCenter && _tpConfig.MapZoomEnabled
+                        && Math.Abs(currentZoom - finalZoom) > moveZoomTolerance)
+                    {
+                        await ChangeZoomAsync(finalZoom);
+                        moveZoomTolerance = Math.Max(_tpConfig.PrecisionThreshold, 0.12);
+                        if (Math.Abs(currentZoom - finalZoom) > moveZoomTolerance)
+                        {
+                            throw new RetryException("移图完成后未达到目标缩放档");
+                        }
+
+                        verifyAtCurrentZoom = true;
+                        continue;
+                    }
+
+                    return (currentCenter, currentZoom, verifiedRect, currentOcclusions);
+                }
             }
 
             if (lastAreaSwitch is not null)
@@ -1571,25 +1715,21 @@ public sealed class GeminiTpTask : ITpTask
             if (currentOcclusions is null)
             {
                 currentOcclusions = _dragExecutor.CaptureCurrentOcclusions(_captureRect.Width, _captureRect.Height);
-                if (canEarlyStop && IsTargetSafe())
+                if (!needsVerification && HasArrived() && !moveToCenter)
                 {
-                    break;
+                    return (currentCenter, currentZoom, verifiedRect, currentOcclusions);
                 }
             }
 
             verifiedRect = null;
             double effCurrentZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
-            double effClickZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, clickMaxZoom);
-            double postZoomScale = _tpConfig.MapZoomEnabled
-                                   && currentZoom > clickMaxZoom + _tpConfig.PrecisionThreshold
-                                   && effClickZoom > 0
+            double effClickZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, finalZoom);
+            double postZoomScale = NeedsPostZoom(_tpConfig.MapZoomEnabled, currentZoom, finalZoom, _tpConfig.PrecisionThreshold)
                 ? Math.Max(1.0, effCurrentZoom / effClickZoom)
                 : 1.0;
-
             double rawDx1080 = _effectiveMapScaleFactor * (targetX - currentCenter.X) / effCurrentZoom;
             double rawDy1080 = _effectiveMapScaleFactor * (targetY - currentCenter.Y) / effCurrentZoom;
             double rawDist1080 = Math.Sqrt(rawDx1080 * rawDx1080 + rawDy1080 * rawDy1080);
-
             double needWorldDx = targetX - currentCenter.X;
             double needWorldDy = targetY - currentCenter.Y;
 
@@ -1597,7 +1737,7 @@ public sealed class GeminiTpTask : ITpTask
             // 1) 首步若单步可轻松带到内圈(margin=165)，优先拉进舒适区防止擦边欠拖拆出第 2 段；
             // 2) 首步若处于单步临界距离，改用紧凑偏移(margin=90)尽量压成一步长拖；
             // 3) 补拖阶段只要单步够直拉中心就不再贴边试探，杜绝连续 2~3 次短拖。
-            if (rawDist1080 > 240)
+            if (!moveToCenter && rawDist1080 > 240)
             {
                 var (realCapRect, dragBoundsRect) = _dragExecutor.GetCurrentWindowAndDragBounds();
                 var (dragSlope, dragDeadzone) = MapDragExecutor.GetDragPhysics(mapName, currentZoom);
@@ -1624,7 +1764,7 @@ public sealed class GeminiTpTask : ITpTask
                        && (targetPx / clampedSlope + dragDeadzone) <= maxSingleRunwayPx * factor;
 
                 double chosenOffset = 0;
-                if (iter == 0)
+                if (progress.EffectiveDragCount == 0)
                 {
                     double comfortOffset = TeleportClickSafeZone.ComputeDragTargetOffset(
                         rawDx1080,
@@ -1670,83 +1810,63 @@ public sealed class GeminiTpTask : ITpTask
                 }
             }
 
+
             try
             {
-                bool isPlannedFinalSegment = effectiveDragCount + 1 >= targetSegments || rawDist1080 < 1200;
+                int attemptIter = progress.BeginAttempt();
+                dragPrior = currentCenter;
                 bool skipLocateBeforePostZoom = switchToGround is null && allowPostZoomLocateSkip && isTeyvatMap
-                    && failedStarts.Count == 0 && totalAnomalyCount == 0 && deadReckonStreak == 0
-                    && triedRecoveryAreas.Count == 0 && !zoomResyncedAfterScaleMismatch
-                    && NeedsPostZoom(_tpConfig.MapZoomEnabled, currentZoom, clickMaxZoom, _tpConfig.PrecisionThreshold);
+                    && failedStarts.Count == 0 && anomalyCount == 0 && !needsVerification
+                    && recoverySwitchCount == 0 && !zoomResyncedAfterScaleMismatch
+                    && NeedsPostZoom(_tpConfig.MapZoomEnabled, currentZoom, finalZoom, _tpConfig.PrecisionThreshold);
                 var outcome = await _dragExecutor.ExecuteDragStepAsync(
-                    iter,
-                    mapName,
-                    country,
-                    currentCenter,
-                    currentZoom,
-                    needWorldDx,
-                    needWorldDy,
-                    failedStarts,
-                    LocateDrag,
-                    probe,
+                    attemptIter, mapName, country, currentCenter, currentZoom, needWorldDx, needWorldDy, failedStarts, LocateDrag, probe,
                     finalTargetWorld: finalTargetWorld,
-                    canDeadReckon: deadReckonStreak == 0 && totalAnomalyCount == 0 && effectiveDragCount < targetSegments - 1,
-                    preferRectOnEnd: isPlannedFinalSegment,
+                    canDeadReckon: switchToGround is null && progress.CanUseBlindDrag,
+                    preferRectOnEnd: !progress.CanUseBlindDrag || rawDist1080 < 1200,
                     currentOcclusions: currentOcclusions,
                     canSkipLocateBeforePostZoom: skipLocateBeforePostZoom
                         ? (predictedCenter, occlusions) => IsPredictedPointSafelyClickable(
-                            targetX, targetY, mapName, predictedCenter, currentZoom, clickMaxZoom, country,
+                            targetX, targetY, mapName, predictedCenter, currentZoom, finalZoom, country,
                             dynamicOcclusions: occlusions, requireDynamicSnapshot: true, requirePostZoomInnerZone: true)
                         : null,
                     isUndergroundDarkened: switchToGround is not null);
                 currentOcclusions = outcome.Occlusions;
+                progress.Apply(outcome);
 
                 if (outcome.ZeroMoveDetected)
                 {
-                    if (outcome.NewCenter != currentCenter)
-                    {
-                        currentCenter = outcome.NewCenter;
-                    }
-
+                    currentCenter = outcome.NewCenter;
                     failedStarts.Add(outcome.Start1080P);
                     if (++zeroMoveStreak > 3)
                     {
-                        if (switchToGround is not null)
-                        {
-                            dragPrior = currentCenter;
-                            dragPriorRadius = 600;
-                            throw new MapPositionNotRecognizedException("暗化层拖动多次未生效");
-                        }
-
-                        throw new RetryException("多次拖动地图未生效，重新传送");
+                        throw new MapPositionNotRecognizedException("多次拖动地图未生效");
                     }
 
                     continue;
                 }
 
                 zeroMoveStreak = 0;
-                effectiveDragCount++;
                 currentCenter = outcome.NewCenter;
-
+                needsVerification = outcome.UsedDeadReckon || outcome.SkippedLocateBeforePostZoom;
                 if (outcome.SkippedLocateBeforePostZoom)
                 {
+                    allowPostZoomLocateSkip = false;
                     _logger.LogDebug("[GeminiDrag] 画布已有效位移并停稳，回缩后精定位 zoom={Zoom:0.00}->{Target:0.00}",
-                        currentZoom, clickMaxZoom);
-                    break;
+                        currentZoom, finalZoom);
+                    await ChangeZoomAsync(finalZoom, finalZoom + _tpConfig.PrecisionThreshold);
+                    verifyAtCurrentZoom = true;
+                    continue;
                 }
 
                 if (outcome.UsedDeadReckon)
                 {
-                    deadReckonStreak++;
+                    // 已抵达或超限时在循环顶部真定位；仍需推进的末段由执行器强制定位。
                     continue;
                 }
 
-                deadReckonStreak = 0;
-                anomalyStreak = 0;
-                darkStreak = 0;
-
-                if (!zoomResyncedAfterScaleMismatch
-                    && outcome.Cosine >= 0.90
-                    && outcome.ExpectedWorldDist >= 150
+                verifiedRect = outcome.VerifiedRect != default ? outcome.VerifiedRect : null;
+                if (!zoomResyncedAfterScaleMismatch && outcome.Cosine >= 0.90 && outcome.ExpectedWorldDist >= 150
                     && (outcome.Ratio < 0.78 || outcome.Ratio > 1.28))
                 {
                     zoomResyncedAfterScaleMismatch = true;
@@ -1757,218 +1877,35 @@ public sealed class GeminiTpTask : ITpTask
                             "[GeminiDrag] 拖动比例异常(ratio={Ratio:0.00},cos={Cos:0.00})，校正缩放 {Old:0.00}->{New:0.00}",
                             outcome.Ratio, outcome.Cosine, currentZoom, liveZoom);
                         currentZoom = liveZoom;
-                        effCurrentZoom = TeleportClickSafeZone.GetEffectiveZoom(mapName, currentZoom);
+                        ClearPositionCache();
+                        verifyAtCurrentZoom = true;
                     }
                 }
 
-                if (outcome.VerifiedRect != default)
+                if (!needsVerification && verifiedRect is null
+                    && ((outcome.Ratio < 0.48 && outcome.Cosine > 0.30) || (!isTeyvatMap && rawDist1080 < 980)))
                 {
-                    var rectCenter = new Point2f(
-                        outcome.VerifiedRect.X + outcome.VerifiedRect.Width / 2f,
-                        outcome.VerifiedRect.Y + outcome.VerifiedRect.Height / 2f);
-                    if (IsQuickRectSafelyClickableAfterPostZoom(
-                            mapName,
-                            outcome.VerifiedRect,
-                            rectCenter,
-                            targetX,
-                            targetY,
-                            currentZoom,
-                            clickMaxZoom,
-                            country,
-                            currentOcclusions))
+                    Rect quickRect = TryGetBigMapRectQuick(mapName, currentCenter, currentZoom, out currentOcclusions);
+                    if (quickRect != default)
                     {
-                        currentCenter = rectCenter;
-                        verifiedRect = outcome.VerifiedRect;
-                        _logger.LogDebug("[GeminiDrag] 刹车定位兼得Rect命中可点击区，直接跳出并免重复精定位");
-                        break;
-                    }
-                }
-                else
-                {
-                    double remDx1080 = _effectiveMapScaleFactor * (targetX - currentCenter.X) / effCurrentZoom;
-                    double remDy1080 = _effectiveMapScaleFactor * (targetY - currentCenter.Y) / effCurrentZoom;
-                    double remDist1080 = Math.Sqrt(remDx1080 * remDx1080 + remDy1080 * remDy1080);
-
-                    if ((outcome.Ratio < 0.48 && outcome.Cosine > 0.30)
-                        || (!isTeyvatMap && remDist1080 < 980))
-                    {
-                        Rect quickRect = TryGetBigMapRectQuick(mapName, currentCenter, currentZoom, out currentOcclusions);
-                        if (quickRect != default)
-                        {
-                            var quickCenter = new Point2f(
-                                quickRect.X + quickRect.Width / 2f,
-                                quickRect.Y + quickRect.Height / 2f);
-                            if (outcome.Ratio < 0.48)
-                            {
-                                currentCenter = quickCenter;
-                            }
-
-                            if (IsQuickRectSafelyClickableAfterPostZoom(
-                                    mapName,
-                                    quickRect,
-                                    quickCenter,
-                                    targetX,
-                                    targetY,
-                                    currentZoom,
-                                    clickMaxZoom,
-                                    country,
-                                    currentOcclusions))
-                            {
-                                currentCenter = quickCenter;
-                                verifiedRect = quickRect;
-                                _logger.LogDebug("[GeminiDrag] 边界视口直检命中可点击区，提前结束拖动(map={Map})", mapName);
-                                break;
-                            }
-                        }
+                        currentCenter = new Point2f(quickRect.X + quickRect.Width / 2f, quickRect.Y + quickRect.Height / 2f);
+                        verifiedRect = quickRect;
                     }
                 }
             }
             catch (MapPositionNotRecognizedException ex)
             {
-                currentOcclusions = null;
-                anomalyStreak++;
-                totalAnomalyCount++;
-                deadReckonStreak = 0;
-                _logger.LogDebug("[GeminiDrag] 拖动后识别异常(连续{Streak}/累计{Total}): {Msg}", anomalyStreak, totalAnomalyCount, ex.Message);
-
-                if (switchToGround is not null)
-                {
-                    // ExecuteDragStepAsync 已松开鼠标，此处才能安全点击地上层按钮。
-                    currentZoom = await switchToGround(currentZoom);
-                    switchToGround = null;
-                    zeroMoveStreak = 0;
-                    var ground = LocateCenterForDrag(mapName, dragPrior, dragPriorRadius, currentZoom, 220,
-                        allowDeadReckon: false, preferRect: true, settledFrame: null);
-                    currentOcclusions = ground.Occlusions;
-                    if (ground.Found)
-                    {
-                        currentCenter = ground.Center;
-                        verifiedRect = ground.VerifiedRect != default ? ground.VerifiedRect : null;
-                        if (verifiedRect is Rect groundRect && IsQuickRectSafelyClickableAfterPostZoom(
-                                mapName, groundRect, currentCenter, targetX, targetY, currentZoom, clickMaxZoom, country, currentOcclusions))
-                        {
-                            break;
-                        }
-
-                        anomalyStreak = 0;
-                        continue;
-                    }
-                }
-
-                if (totalAnomalyCount >= 3)
-                {
-                    throw new RetryException("多次拖动定位异常，重新传送");
-                }
-
-                if (!isTeyvatMap)
-                {
-                    Rect quickRect = TryGetBigMapRectQuick(mapName, currentCenter, currentZoom, out currentOcclusions);
-                    if (quickRect != default)
-                    {
-                        var quickCenter = new Point2f(
-                            quickRect.X + quickRect.Width / 2f,
-                            quickRect.Y + quickRect.Height / 2f);
-                        if (IsQuickRectSafelyClickableAfterPostZoom(
-                                mapName,
-                                quickRect,
-                                quickCenter,
-                                targetX,
-                                targetY,
-                                currentZoom,
-                                clickMaxZoom,
-                                country,
-                                currentOcclusions))
-                        {
-                            currentCenter = quickCenter;
-                            verifiedRect = quickRect;
-                            _logger.LogDebug("[GeminiDrag] 独立地图异常后 Rect 直检命中可点击区，跳出拖动循环");
-                            break;
-                        }
-                    }
-                }
-
-                if (anomalyStreak == 1 && _tpConfig.MapZoomEnabled && currentZoom < (isTeyvatMap ? 5.2 : 3.8))
-                {
-                    // 拉远视口，让周边地形进入画面补足定位特征。
-                    double recoveryZoom = isTeyvatMap
-                        ? Math.Min(currentZoom < 3.8 ? 4.4 : 5.5, _settings.MaxZoomLevel)
-                        : 4.4;
-                    if (recoveryZoom > currentZoom + _tpConfig.PrecisionThreshold)
-                    {
-                        currentOcclusions = null;
-                        currentZoom = await _zoomExecutor.AdjustZoomAsync(currentZoom, recoveryZoom, ReadCurrentZoomLevel, probe);
-                        if (TryRelocateForRecovery(out bool targetSafe))
-                        {
-                            if (targetSafe)
-                            {
-                                break;
-                            }
-
-                            anomalyStreak = 0;
-                            continue;
-                        }
-                    }
-                }
-
-                bool isDark = IsMapScreenTooDark(mapName, customThreshold: null, out double darkBrightness);
-                if (isDark || totalAnomalyCount == 2)
-                {
-                    if (isDark && ++darkStreak > 1)
-                    {
-                        throw new RetryException("地图亮度过低，重新传送");
-                    }
-
-                    _logger.LogWarning(
-                        isDark
-                            ? $"[GeminiDrag] 识别异常且地图极暗({darkBrightness:0.0})，触发切区恢复"
-                            : $"[GeminiDrag] 累计第 {totalAnomalyCount} 次拖动识别异常，强制切区恢复");
-                    if (!await SwitchRecoveryAreaAsync() && TryRelocateForRecovery(out bool targetSafe) && targetSafe)
-                    {
-                        break;
-                    }
-
-                    anomalyStreak = 0;
-                    continue;
-                }
-
-                // totalAnomalyCount == 1 且非极暗
-                if (TryRelocateForRecovery(out bool recoveredTargetSafe))
-                {
-                    if (recoveredTargetSafe)
-                    {
-                        break;
-                    }
-                }
-                else
-                {
-                    _logger.LogWarning("[GeminiDrag] 全图 Knn 匹配未命中，立即切区恢复至目标区域");
-                    await SwitchRecoveryAreaAsync();
-                }
-
-                anomalyStreak = 0;
-            }
-
-            // 温和高阈值极暗兜底：仅在经历至少 2 轮且仍未进入安全可点区时检查，绝不打断正常跨海拖图
-            if (iter >= 2 && switchToGround is null
-                && !IsTargetSafe()
-                && IsMapScreenTooDark(mapName, customThreshold: null, out double lateDark))
-            {
-                if (++darkStreak > 1)
-                {
-                    throw new RetryException("地图亮度过低，重新传送");
-                }
-
-                _logger.LogWarning("[GeminiDrag] 多段拖动后仍处极暗区域({B:0.0})，触发切区恢复", lateDark);
-                if (!await SwitchRecoveryAreaAsync())
-                {
-                    (currentCenter, verifiedRect, _, currentZoom) = await LocateInitialBigMapCenterWithRecoveryAsync(
-                        mapName, targetX, targetY, currentZoom, updateOcclusions: UpdateOcclusions);
-                }
+                anomalyCount++;
+                ClearPositionCache();
+                _logger.LogDebug("[GeminiDrag] 拖动后识别异常(累计{Total}): {Msg}", anomalyCount, ex.Message);
+                await VerifyOrRecoverAsync(dragPrior, progress.IsExhausted);
             }
         }
-
-        return (currentCenter, currentZoom, verifiedRect, currentOcclusions);
     }
+
+    internal static async Task<bool> ConfirmOrRecoverDragAnchorAsync(
+        Func<bool> verify, Func<Task<bool>> zoomAndVerify, Func<Task<bool>> switchAndVerify)
+        => verify() || await zoomAndVerify() || await switchAndVerify();
 
     private bool IsMapScreenTooDark(string mapName, double? customThreshold, out double brightness)
     {
@@ -2389,7 +2326,7 @@ public sealed class GeminiTpTask : ITpTask
 
         // 自救 1：缩放到最佳识别档（4.4 / 霜月 3.6）重试全图
         double recZoom = GetDisplayTpPointZoomLevel(mapName);
-        if (Math.Abs(zoomNow - recZoom) > 0.3 && IsCurrentlyInBigMapUi())
+        if (_tpConfig.MapZoomEnabled && Math.Abs(zoomNow - recZoom) > 0.3 && IsCurrentlyInBigMapUi())
         {
             var swRecZoom = Stopwatch.StartNew();
             updateOcclusions?.Invoke(null);
@@ -2548,6 +2485,7 @@ public sealed class GeminiTpTask : ITpTask
         Point2f imgPos = default;
         DynamicBigMapOcclusions? occlusions = null;
         bool inMapUi = false;
+        bool usedLocal = false;
         bool isTeyvat = string.Equals(mapName, MapTypes.Teyvat.ToString(), StringComparison.Ordinal);
         const int maxAttempts = 2;
         const int waitMs = 40;
@@ -2594,7 +2532,8 @@ public sealed class GeminiTpTask : ITpTask
                                     {
                                         _logger.LogDebug("[GeminiRect] source={Source} zoom={Zoom:0.00} ms={Ms:0} (drag)",
                                             usedWarm ? "warm_full" : "local", currentZoom, Stopwatch.GetElapsedTime(rectStart).TotalMilliseconds);
-                                        return new DragLocateResult(true, rectCenter, UsedDeadReckon: false, VerifiedRect: rectGenshin, Occlusions: occlusions);
+                                        return new DragLocateResult(true, rectCenter, UsedDeadReckon: false,
+                                            VerifiedRect: rectGenshin, Occlusions: occlusions, UsedWarm: usedWarm, UsedLocal: !usedWarm);
                                     }
                                 }
                             }
@@ -2608,7 +2547,7 @@ public sealed class GeminiTpTask : ITpTask
                                 && Distance(warmCenter, pc) <= priorRadius)
                             {
                                 _logger.LogDebug("[GeminiLocate] pos=L2_BigMapWarmFull source=warm_full (drag)");
-                                return new DragLocateResult(true, warmCenter, UsedDeadReckon: false, Occlusions: occlusions);
+                                return new DragLocateResult(true, warmCenter, UsedDeadReckon: false, Occlusions: occlusions, UsedWarm: true);
                             }
 
                             var local256 = BigMapRegionMatcher.GetBigMapPositionInRange(
@@ -2629,12 +2568,14 @@ public sealed class GeminiTpTask : ITpTask
                                 if (g is Point2f gp && Distance(gp, pc) <= maxDist)
                                 {
                                     imgPos = local256;
+                                    usedLocal = !usedOneNn;
                                 }
                             }
                         }
                         else
                         {
                             imgPos = BigMapRegionMatcher.TryNonTeyvatLocalPosition(sb, grey, pc, priorRadius, currentZoom, queryCache: queryCache).Center;
+                            usedLocal = !imgPos.IsEmpty();
                         }
                     }
 
@@ -2681,16 +2622,16 @@ public sealed class GeminiTpTask : ITpTask
 
         if (!inMapUi)
         {
-            throw new InvalidOperationException("当前不在地图界面");
+            if (throwIfNotFound)
+            {
+                throw new InvalidOperationException("当前不在地图界面");
+            }
+
+            return new DragLocateResult(false, default, false);
         }
 
         if (imgPos.IsEmpty())
         {
-            if (allowDeadReckon && priorCenter is Point2f fallbackPrior)
-            {
-                return new DragLocateResult(true, fallbackPrior, UsedDeadReckon: true, Occlusions: occlusions);
-            }
-
             if (throwIfNotFound)
             {
                 throw new MapPositionNotRecognizedException("大地图特征点匹配识别位置失败");
@@ -2716,7 +2657,7 @@ public sealed class GeminiTpTask : ITpTask
             return new DragLocateResult(false, default, false, Occlusions: occlusions);
         }
 
-        return new DragLocateResult(true, genshin.Value, UsedDeadReckon: false, Occlusions: occlusions);
+        return new DragLocateResult(true, genshin.Value, UsedDeadReckon: false, Occlusions: occlusions, UsedLocal: usedLocal);
     }
 
     private Point2f? TryLocateCenterLocal(
@@ -3260,14 +3201,65 @@ public sealed class GeminiTpTask : ITpTask
             return;
         }
 
-        double elapsedMs = Stopwatch.GetElapsedTime(_lastBigMapOpenedTick).TotalMilliseconds;
-        int readyDelayMs = _delays.BigMapInputReadyDelayMs;
-        if (elapsedMs < readyDelayMs)
-        {
-            await PreciseDelayHelper.DelayAsync(_runtime, (int)Math.Ceiling(readyDelayMs - elapsedMs), _ct);
-        }
+        long openedTick = _lastBigMapOpenedTick;
+        await WaitForBigMapInputReadyCoreAsync(_delays.BigMapInputReadyDelayMs, _ct,
+            () => Stopwatch.GetElapsedTime(openedTick).TotalMilliseconds, ms => _runtime.Delay(ms, _ct),
+            samples =>
+            {
+                using var ra = _runtime.CaptureToRectArea();
+                return IsInBigMapUiViaAssets(ra) && MapDragExecutor.TryCaptureCentralMapSamples(ra.SrcMat, samples);
+            });
 
         _lastBigMapOpenedTick = 0;
+    }
+
+    internal static async Task WaitForBigMapInputReadyCoreAsync(
+        int readyDelayMs, CancellationToken ct, Func<double> getElapsedMs, Func<int, Task> delay,
+        Func<Vec3b[], bool> tryCaptureSamples)
+    {
+        const int pollMs = 10;
+        int maxWaitMs = Math.Max(readyDelayMs + 150, 200);
+        var cur = new Vec3b[MapDragExecutor.MapSamplePointCount];
+        var prev = new Vec3b[MapDragExecutor.MapSamplePointCount];
+        bool hasPrev = false;
+        int hits = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (getElapsedMs() >= maxWaitMs)
+            {
+                return;
+            }
+
+            bool captured;
+            try
+            {
+                captured = tryCaptureSamples(cur);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
+            {
+                captured = false;
+            }
+
+            hits = captured && hasPrev && MapDragExecutor.CountCloseMapSamples(cur, prev, maxChannelDiff: 3) >= 10
+                ? hits + 1
+                : 0;
+            if (captured)
+            {
+                (cur, prev) = (prev, cur);
+            }
+            hasPrev = captured;
+
+            ct.ThrowIfCancellationRequested();
+            double elapsedMs = getElapsedMs();
+            if (elapsedMs >= maxWaitMs || (elapsedMs >= readyDelayMs && hits >= 2))
+            {
+                return;
+            }
+
+            int nextDeadlineMs = hits >= 2 ? readyDelayMs : maxWaitMs;
+            await delay((int)Math.Min(pollMs, Math.Ceiling(nextDeadlineMs - elapsedMs)));
+        }
     }
 
     private async Task<bool> EnsureBigMapOpenAsync(string mapName, string stageReason)
@@ -3291,7 +3283,9 @@ public sealed class GeminiTpTask : ITpTask
             await _runtime.Delay(_delays.ReturnMainUiPostDelayMs, _ct);
             if (!await TryToOpenBigMapUiAsync(retryCount, mapName, diagnostics, onOpened))
             {
-                throw new RetryException("打开大地图失败，请检查按键绑定中「打开地图」按键设置是否和原神游戏中一致！");
+                throw new RetryException(_settings.UseFastOpenMap
+                    ? "快速开图失败，请检查按键绑定中「打开聊天框」和「打开地图」的设置是否与原神游戏一致！"
+                    : "打开大地图失败，请检查按键绑定中「打开地图」按键设置是否和原神游戏中一致！");
             }
         }
     }
@@ -3324,14 +3318,45 @@ public sealed class GeminiTpTask : ITpTask
             return true;
         }
 
-        const int maxPress = 16;
         int renderToleranceMs = _delays.GetBigMapRenderToleranceMs(retryCount) + GetExtraBigMapRenderMs(mapName);
-        int pressCount = 0;
 
         async Task<bool> ConfirmOpenedMapIfNeededAsync() =>
             !diagnostics.NeedsConfirm || await diagnostics.TimeConfirmationAsync(
                 () => ConfirmBigMapStaysOpenAfterMultiPressAsync(confirmWindowMs, diagnostics, onOpened: onOpened));
 
+        if (_settings.UseFastOpenMap)
+        {
+            const int maxFastAttempts = 20;
+            for (int attempt = 0; attempt < maxFastAttempts; attempt++)
+            {
+                _ct.ThrowIfCancellationRequested();
+                bool alreadyOpened = false;
+                if (attempt > 0)
+                {
+                    try
+                    {
+                        using var ra = _runtime.CaptureToRectArea();
+                        alreadyOpened = TryInspectOpenedMapFrame(ra, onOpened, diagnostics);
+                    }
+                    catch (Exception ex) when (!diagnostics.AcceptedFrame && ex is not OperationCanceledException and not NormalEndException)
+                    {
+                        _logger.LogDebug(ex, "[GeminiOpen] fastOpen=True 重试快速开图前探测大地图失败");
+                    }
+                }
+
+                if ((alreadyOpened || await TryFastOpenBigMapAsync(renderToleranceMs, swallowProbeMs, onOpened, diagnostics))
+                    && await ConfirmOpenedMapIfNeededAsync())
+                {
+                    return true;
+                }
+            }
+
+            _logger.LogWarning("[GeminiOpen] fastOpen=True 快速开图连续尝试 {Attempts} 次仍未进入大地图，交回上层恢复", maxFastAttempts);
+            return false;
+        }
+
+        const int maxPress = 16;
+        int pressCount = 0;
         while (pressCount < maxPress)
         {
             PressOpenMap(diagnostics);
@@ -3366,6 +3391,50 @@ public sealed class GeminiTpTask : ITpTask
             {
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    private async Task<bool> TryFastOpenBigMapAsync(
+        int renderToleranceMs, int swallowProbeMs, Action<ImageRegion, double?>? onOpened,
+        BigMapOpenDiagnostics diagnostics, long totalDeadline = long.MaxValue)
+    {
+        var opener = new FastBigMapOpener(_runtime, _logger, _ct);
+        var result = await opener.ExecuteAsync(totalDeadline,
+            frame => TryInspectOpenedMapFrame(frame, onOpened, diagnostics), diagnostics.RecordPress);
+        if (result != FastBigMapOpener.Result.Triggered)
+        {
+            return result == FastBigMapOpener.Result.AlreadyInBigMap;
+        }
+
+        const int pollMs = 10;
+        int paimonCheckDelayMs = Math.Max(BigMapOpenPaimonCheckDelayMs, swallowProbeMs);
+        long renderDeadline = Math.Min(Environment.TickCount64 + renderToleranceMs, totalDeadline);
+        while (Environment.TickCount64 < renderDeadline)
+        {
+            _ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var frame = _runtime.CaptureToRectArea();
+                if (TryInspectOpenedMapFrame(frame, onOpened, diagnostics))
+                {
+                    return true;
+                }
+
+                if (Stopwatch.GetElapsedTime(diagnostics.LastPressTick).TotalMilliseconds >= paimonCheckDelayMs
+                    && GeminiVision.HasPaimonMenuFast(frame))
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex) when (!diagnostics.AcceptedFrame && ex is not OperationCanceledException and not NormalEndException)
+            {
+                _logger.LogDebug(ex, "[GeminiOpen] fastOpen=True 快速开图后探测大地图失败");
+            }
+
+            int remainingMs = (int)Math.Clamp(renderDeadline - Environment.TickCount64, 0, pollMs);
+            await PreciseDelayHelper.DelayAsync(_runtime, remainingMs, _ct);
         }
 
         return false;
@@ -3508,7 +3577,7 @@ public sealed class GeminiTpTask : ITpTask
         string? mapName, int timeoutMs = 12_000, Action<ImageRegion, double?>? onOpened = null)
     {
         _ct.ThrowIfCancellationRequested();
-        var diagnostics = new BigMapOpenDiagnostics();
+        var diagnostics = new BigMapOpenDiagnostics(_settings.UseFastOpenMap);
         using (var raInit = _runtime.CaptureToRectArea())
         {
             if (diagnostics.InspectInitialFrame(TryInspectOpenedMapFrame(raInit, onOpened, diagnostics)))
@@ -3580,6 +3649,17 @@ public sealed class GeminiTpTask : ITpTask
                 nonMainUiSinceTick = 0;
                 triedMapInUnknownUi = false;
 
+                if (_settings.UseFastOpenMap)
+                {
+                    if (await TryFastOpenBigMapAsync(renderWaitMs, swallowProbeMs, onOpened, diagnostics, totalDeadline)
+                        && await TryConfirmBigMapOpenAsync(totalDeadline))
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
                 PressOpenMap(diagnostics);
                 var (probeBigMap, leftMainUi) = await ProbeBigMapAfterPressAsync(swallowProbeMs, onOpened, diagnostics, totalDeadline);
 
@@ -3647,6 +3727,17 @@ public sealed class GeminiTpTask : ITpTask
             if (!triedMapInUnknownUi && unknownElapsed >= unknownTryMapDelayMs)
             {
                 triedMapInUnknownUi = true;
+                if (_settings.UseFastOpenMap)
+                {
+                    if (await TryFastOpenBigMapAsync(renderWaitMs, swallowProbeMs, onOpened, diagnostics, totalDeadline)
+                        && await TryConfirmBigMapOpenAsync(totalDeadline))
+                    {
+                        return;
+                    }
+
+                    continue;
+                }
+
                 PressOpenMap(diagnostics);
                 long unknownPollDeadline = Math.Min(Environment.TickCount64 + _delays.UnknownUiPollTimeoutMs, totalDeadline);
                 await PreciseDelayHelper.DelayAsync(_runtime,
@@ -3740,21 +3831,29 @@ public sealed class GeminiTpTask : ITpTask
             return;
         }
 
+        if (_settings.UseFastOpenMap)
+        {
+            _logger.LogWarning(
+                "[GeminiOpen] fastOpen=True 重试开图持续尝试 {Ms:0}ms（快速开图触发 {PressCount} 次，清障 {EscCount} 次）仍未进入大地图",
+                sw.Elapsed.TotalMilliseconds, diagnostics.PressCount, escRecoveryCount);
+            throw new RetryException("重试快速开图超时，请检查按键绑定中「打开聊天框」和「打开地图」的设置是否与原神游戏一致！");
+        }
+
         _logger.LogWarning(
             "[GeminiOpen] 重试开图持续尝试 {Ms:0}ms（按 M {PressCount} 次，清障 {EscCount} 次）仍未进入大地图",
             sw.Elapsed.TotalMilliseconds, diagnostics.PressCount, escRecoveryCount);
         throw new RetryException("重试传送连续尝试打开大地图超时，请检查按键绑定中「打开地图」按键设置是否和原神游戏中一致！");
     }
 
-    private sealed class BigMapOpenDiagnostics
+    private sealed class BigMapOpenDiagnostics(bool fastOpen)
     {
         private readonly long _startTick = Stopwatch.GetTimestamp();
         private bool? _alreadyOpen;
         private double? _firstHitMs;
         private double? _confirmMs;
-        private long _lastPressTick;
         private double? _sinceLastPressMs;
 
+        public long LastPressTick { get; private set; }
         public int PressCount { get; private set; }
         public bool AcceptedFrame { get; set; }
         public bool NeedsConfirm => _sinceLastPressMs is double elapsedMs && NeedsMultiPressConfirm(PressCount, elapsedMs);
@@ -3767,7 +3866,7 @@ public sealed class GeminiTpTask : ITpTask
 
         public void RecordPress(long tick)
         {
-            _lastPressTick = tick;
+            LastPressTick = tick;
             PressCount++;
         }
 
@@ -3775,7 +3874,7 @@ public sealed class GeminiTpTask : ITpTask
         {
             long hitTick = Stopwatch.GetTimestamp();
             _firstHitMs ??= Stopwatch.GetElapsedTime(_startTick, hitTick).TotalMilliseconds;
-            _sinceLastPressMs = PressCount > 0 ? Stopwatch.GetElapsedTime(_lastPressTick, hitTick).TotalMilliseconds : null;
+            _sinceLastPressMs = PressCount > 0 ? Stopwatch.GetElapsedTime(LastPressTick, hitTick).TotalMilliseconds : null;
             _confirmMs = null;
         }
 
@@ -3795,7 +3894,12 @@ public sealed class GeminiTpTask : ITpTask
         public void Log(ILogger logger, CancellationToken ct, int escCount = 0)
         {
             ct.ThrowIfCancellationRequested();
-            const string message = "[GeminiOpen] total={TotalMs:0}ms pressCount={PressCount} alreadyOpen={AlreadyOpen} firstHit={FirstHitMs:0}ms multiPressConfirm={MultiPressConfirm} confirm={ConfirmMs:0}ms escCount={EscCount}";
+            string message = "[GeminiOpen] total={TotalMs:0}ms pressCount={PressCount} alreadyOpen={AlreadyOpen} firstHit={FirstHitMs:0}ms multiPressConfirm={MultiPressConfirm} confirm={ConfirmMs:0}ms escCount={EscCount}";
+            if (fastOpen)
+            {
+                message += " fastOpen=True";
+            }
+
             double totalMs = Stopwatch.GetElapsedTime(_startTick).TotalMilliseconds;
             if (PressCount > 0)
             {

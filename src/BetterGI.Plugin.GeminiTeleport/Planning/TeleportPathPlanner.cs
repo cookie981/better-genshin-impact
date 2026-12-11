@@ -76,6 +76,70 @@ internal sealed record PlannedRoute(
 /// </summary>
 internal static class TeleportPathPlanner
 {
+    internal const double MoveArrivalPx = 200.0;
+
+    public static PlannedRoute PlanMapMove(PlanInput input, double targetZoom)
+    {
+        var candidates = new List<PlanCandidate>(3);
+        double startZoom = input.CurrentZoom;
+        double finalZoom = input.MapZoomEnabled && Math.Abs(startZoom - targetZoom) > input.PrecisionThreshold
+            ? targetZoom : startZoom;
+
+        void Add(double travelZoom)
+        {
+            bool before = travelZoom != startZoom;
+            bool after = Math.Abs(travelZoom - targetZoom) > input.PrecisionThreshold && input.MapZoomEnabled;
+            double finish = after ? targetZoom : travelZoom;
+            var (dragMs, segments) = EstimateMoveDragPhase(input, travelZoom, finish);
+            var cp = input.CostParams;
+            double cost = dragMs + (before ? EstimateZoomCostMs(startZoom, travelZoom, cp) : 0)
+                + (after ? EstimateZoomCostMs(travelZoom, targetZoom, cp) : 0)
+                + (after || segments == 0 ? cp.CostLocalLocateMs : 0);
+            candidates.Add(new PlanCandidate(
+                before ? RouteStrategyKind.ZoomAndDrag : RouteStrategyKind.DirectDrag,
+                cost, segments, (before ? 1 : 0) + (after ? 1 : 0), null,
+                before ? travelZoom : null, finish, $"移图{segments}段(z={travelZoom:0.00}→{finish:0.00})"));
+        }
+
+        Add(startZoom);
+        if (input.MapZoomEnabled && startZoom < finalZoom)
+        {
+            Add(finalZoom);
+        }
+
+        if (input.MapZoomEnabled && input.MaxAllowedZoom > startZoom + input.PrecisionThreshold
+            && Math.Abs(input.MaxAllowedZoom - finalZoom) > input.PrecisionThreshold)
+        {
+            Add(input.MaxAllowedZoom);
+        }
+
+        candidates.Sort(static (a, b) => a.EstimatedMs.CompareTo(b.EstimatedMs));
+        return new PlannedRoute(candidates[0], candidates);
+    }
+
+    internal static int EstimateRemainingDragSegments(PlanInput input, double finalZoom, bool moveToCenter)
+    {
+        if (moveToCenter)
+        {
+            return EstimateMoveDragPhase(input, input.CurrentZoom, finalZoom).Segments;
+        }
+
+        double postZoomScale = input.MapZoomEnabled && input.CurrentZoom > finalZoom + input.PrecisionThreshold
+            ? Math.Max(1.0, TeleportClickSafeZone.GetEffectiveZoom(input.TargetMapName, input.CurrentZoom)
+                / TeleportClickSafeZone.GetEffectiveZoom(input.TargetMapName, finalZoom))
+            : 1.0;
+        return EstimateDragPhaseCostMs(input, input.CurrentCenter, input.CurrentZoom,
+            postZoomScale, input.CostParams, input.InitialOcclusions).Segments;
+    }
+
+    internal static double MoveTravelArrivalPx(string mapName, double travelZoom, double finalZoom)
+        => MoveArrivalPx * Math.Min(1.0, TeleportClickSafeZone.GetEffectiveZoom(mapName, finalZoom)
+            / TeleportClickSafeZone.GetEffectiveZoom(mapName, travelZoom));
+
+    private static (double TotalMs, int Segments) EstimateMoveDragPhase(PlanInput input, double travelZoom, double finalZoom)
+        => EstimateDragPhaseCostMs(input, input.CurrentCenter, travelZoom, 1.0, input.CostParams,
+            input.InitialOcclusions, MoveTravelArrivalPx(input.TargetMapName, travelZoom, finalZoom));
+
     public static PlannedRoute PlanBestRoute(PlanInput input)
     {
         var candidates = new List<PlanCandidate>(16);
@@ -458,24 +522,23 @@ internal static class TeleportPathPlanner
         double travelZoom,
         double postZoomScale,
         CostModelParams cp,
-        DynamicBigMapOcclusions? dynamicOcclusions)
+        DynamicBigMapOcclusions? dynamicOcclusions,
+        double? centerArrivalPx = null)
     {
         double effectiveZoom = TeleportClickSafeZone.GetEffectiveZoom(input.TargetMapName, travelZoom);
         double rawDx = input.MapScaleFactor * (input.TargetX - startCenter.X) / effectiveZoom;
         double rawDy = input.MapScaleFactor * (input.TargetY - startCenter.Y) / effectiveZoom;
         double rawDist = Math.Sqrt(rawDx * rawDx + rawDy * rawDy);
-        if (rawDist <= 5.0)
+        if (centerArrivalPx is double arrival ? rawDist < arrival : rawDist <= 5.0)
         {
             return (0, 0);
         }
 
-        double safeOffset = TeleportClickSafeZone.ComputeDragTargetOffset(
-            rawDx,
-            rawDy,
-            safeMarginPx: 90.0,
-            country: input.TargetCountry,
-            postZoomScale: postZoomScale,
-            dynamicOcclusions: dynamicOcclusions);
+        double safeOffset = centerArrivalPx is double centerRadius
+            ? Math.Min(centerRadius, Math.Max(0, rawDist - 5.01))
+            : TeleportClickSafeZone.ComputeDragTargetOffset(
+                rawDx, rawDy, safeMarginPx: 90.0, country: input.TargetCountry,
+                postZoomScale: postZoomScale, dynamicOcclusions: dynamicOcclusions);
 
         int? landingKeyPoints = null;
         if (input.EstimateViewportKeyPoints is { } estimate)
