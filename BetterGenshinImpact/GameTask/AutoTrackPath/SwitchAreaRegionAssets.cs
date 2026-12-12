@@ -237,4 +237,41 @@ internal sealed class SwitchAreaRegionAssets
     /// 取某地区的第二层 b 变体模板识别对象；未配置 / 模板缺失返回 null。
     /// </summary>
     public RecognitionObject? GetB(string areaName) => _byAreaNameB.TryGetValue(areaName, out var ro) ? ro : null;
+
+    /// <summary>
+    /// 整块右 1/3 匹配，并区分命中的是普通模板还是选中态（b 变体）模板。
+    /// 两层同时命中时取得分更高的那个。
+    /// </summary>
+    /// <returns>(命中矩形, 是否选中)；两层都未命中返回 null。</returns>
+    public (Rect Rect, bool IsSelected)? MatchInAllCellsWithSelection(ImageRegion ra, string areaName)
+    {
+        var primary = MatchWithScore(ra, Get(areaName));
+        var secondary = MatchWithScore(ra, GetB(areaName));
+        if (secondary is { } selected && (primary is null || selected.Score > primary.Value.Score))
+        {
+            return (selected.Rect, true);
+        }
+
+        return primary is { } unselected ? (unselected.Rect, false) : null;
+    }
+
+    /// <summary>
+    /// 单层模板匹配，命中时返回矩形与得分。
+    /// </summary>
+    private static (Rect Rect, double Score)? MatchWithScore(ImageRegion ra, RecognitionObject? templateRo)
+    {
+        if (templateRo == null)
+        {
+            return null;
+        }
+
+        using var hit = ra.Find(templateRo);
+        double score = hit.MatchScore ?? 0d;
+        if (hit.IsExist() && SwitchAreaTemplateMatchDecisions.IsHit(score, templateRo.Threshold))
+        {
+            return (new Rect(hit.X, hit.Y, hit.Width, hit.Height), score);
+        }
+
+        return null;
+    }
 }

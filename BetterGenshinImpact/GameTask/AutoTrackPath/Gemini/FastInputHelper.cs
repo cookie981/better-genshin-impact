@@ -1,43 +1,50 @@
+using BetterGenshinImpact.Core.Input;
+using BetterGenshinImpact.GameTask;
+using BetterGenshinImpact.GameTask.AutoTrackPath;
+using BetterGenshinImpact.GameTask.Model.Area;
+using BetterGenshinImpact.GameTask.Runtime;
+using BetterGenshinImpact.Helpers;
 using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-using BetterGenshinImpact.Core.Input;
-using BetterGenshinImpact.GameTask.Model.Area;
-using BetterGenshinImpact.Helpers;
-using Vanara.PInvoke;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
+/// <summary>
+/// 极速前景输入辅助器：
+/// 绕过宿主 <see cref="DesktopRegion"/> 内置的 50ms+50ms (~115ms) 固定睡眠，
+/// 统一通过 <c>InputHub.Foreground.Mouse</c> 发送 20ms 干净点击并精确返回按下时间戳。
+/// </summary>
 internal static class FastInputHelper
 {
     public const int DefaultClickHoldMs = 20;
     public const int DefaultPreDownMs = 5;
 
-    public static void MoveToCapture(int captureWidth, int captureHeight, double clickX, double clickY)
+    public static void MoveToCapture(GameRuntime runtime, int captureWidth, int captureHeight, double clickX, double clickY)
     {
-        var rect = SystemControl.GetCaptureRect(TaskContext.Instance().GameHandle);
-        if (rect.Width <= 0 || rect.Height <= 0)
+        var realRect = SystemControl.GetCaptureRect(TaskContext.Instance().GameHandle);
+        if (realRect.Width <= 0 || realRect.Height <= 0)
         {
-            rect = TaskContext.Instance().SystemInfo.CaptureAreaRect;
+            realRect = TaskContext.Instance().SystemInfo.CaptureAreaRect;
         }
 
-        var scaleX = rect.Width / Math.Max(1.0, captureWidth);
-        var scaleY = rect.Height / Math.Max(1.0, captureHeight);
-        var screenX = rect.X + clickX * scaleX;
-        var screenY = rect.Y + clickY * scaleY;
-        var workingArea = PrimaryScreen.WorkingArea;
-        var absX = screenX * 65535.0 / Math.Max(1, workingArea.Width);
-        var absY = screenY * 65535.0 / Math.Max(1, workingArea.Height);
+        double scaleX = realRect.Width / Math.Max(1.0d, captureWidth);
+        double scaleY = realRect.Height / Math.Max(1.0d, captureHeight);
+        double desktopX = realRect.X + clickX * scaleX;
+        double desktopY = realRect.Y + clickY * scaleY;
+
+        var area = PrimaryScreen.WorkingArea;
+        double absX = desktopX * 65535.0 / Math.Max(1, area.Width);
+        double absY = desktopY * 65535.0 / Math.Max(1, area.Height);
         InputHub.Foreground.Mouse.MoveMouseTo(absX, absY);
     }
 
-    public static void MoveTo1080P(double x1080, double y1080)
-    {
-        MoveToCapture(1920, 1080, x1080, y1080);
-    }
+    public static void MoveTo1080P(GameRuntime runtime, double x1080, double y1080)
+        => MoveToCapture(runtime, 1920, 1080, x1080, y1080);
 
     public static async Task<long> FastClickCaptureAsync(
+        GameRuntime runtime,
         int captureWidth,
         int captureHeight,
         double clickX,
@@ -47,19 +54,19 @@ internal static class FastInputHelper
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        MoveToCapture(captureWidth, captureHeight, clickX, clickY);
+        MoveToCapture(runtime, captureWidth, captureHeight, clickX, clickY);
         if (preDownMs > 0)
         {
-            await PreciseDelayHelper.DelayAsync(preDownMs, ct);
+            await PreciseDelayHelper.DelayAsync(runtime, preDownMs, ct);
         }
 
-        var clickDownTick = Stopwatch.GetTimestamp();
+        long clickDownTick = Stopwatch.GetTimestamp();
         InputHub.Foreground.Mouse.LeftButtonDown();
         try
         {
             if (holdMs > 0)
             {
-                await PreciseDelayHelper.DelayAsync(holdMs, ct);
+                await PreciseDelayHelper.DelayAsync(runtime, holdMs, ct);
             }
         }
         finally
@@ -71,16 +78,16 @@ internal static class FastInputHelper
     }
 
     public static Task<long> FastClick1080PAsync(
+        GameRuntime runtime,
         double x1080,
         double y1080,
         int preDownMs = DefaultPreDownMs,
         int holdMs = DefaultClickHoldMs,
         CancellationToken ct = default)
-    {
-        return FastClickCaptureAsync(1920, 1080, x1080, y1080, preDownMs, holdMs, ct);
-    }
+        => FastClickCaptureAsync(runtime, 1920, 1080, x1080, y1080, preDownMs, holdMs, ct);
 
     public static async Task<long> FastClickRegionAsync(
+        GameRuntime runtime,
         Region region,
         int preDownMs = DefaultPreDownMs,
         int holdMs = DefaultClickHoldMs,
@@ -90,16 +97,16 @@ internal static class FastInputHelper
         region.Move();
         if (preDownMs > 0)
         {
-            await PreciseDelayHelper.DelayAsync(preDownMs, ct);
+            await PreciseDelayHelper.DelayAsync(runtime, preDownMs, ct);
         }
 
-        var clickDownTick = Stopwatch.GetTimestamp();
+        long clickDownTick = Stopwatch.GetTimestamp();
         InputHub.Foreground.Mouse.LeftButtonDown();
         try
         {
             if (holdMs > 0)
             {
-                await PreciseDelayHelper.DelayAsync(holdMs, ct);
+                await PreciseDelayHelper.DelayAsync(runtime, holdMs, ct);
             }
         }
         finally

@@ -17,6 +17,7 @@ public partial class TpTaskGeminiConfig : ObservableValidator
     public const double DefaultDelayScale = 1.0;
     public const double MaxDelayScale = 3.0;
     public const double DefaultWheelZoomMaxDelta = 1.1;
+    public const int DefaultCompletionPollIntervalMilliseconds = 200;
 
     public const double DefaultCostSwitchAreaMs = 595.0;
     public const double DefaultCostZoomSliderBaseMs = 280.0;
@@ -78,6 +79,10 @@ public partial class TpTaskGeminiConfig : ObservableValidator
     [ObservableProperty]
     private bool _allowDragOutsideWindow = true;
 
+    /// <summary>是否使用多键连按 + 派蒙检测的快速开图流程（默认沿用稳定流程）。</summary>
+    [ObservableProperty]
+    private bool _useFastOpenMap = false;
+
     [ObservableProperty]
     private bool _enableParallelMiniMapLocate = true;
 
@@ -130,6 +135,7 @@ public partial class TpTaskGeminiConfig : ObservableValidator
             EnableWheelZoom = EnableWheelZoom,
             WheelZoomMaxDelta = ClampFinite(WheelZoomMaxDelta, 0.1, 2.5, DefaultWheelZoomMaxDelta),
             AllowDragOutsideWindow = AllowDragOutsideWindow,
+            UseFastOpenMap = UseFastOpenMap,
             EnableParallelMiniMapLocate = EnableParallelMiniMapLocate,
             DebugProbeMode = DebugProbeMode,
             CostSwitchAreaMs = ClampFinite(CostSwitchAreaMs, 50.0, 5000.0, DefaultCostSwitchAreaMs),
@@ -154,6 +160,7 @@ public partial class TpTaskGeminiConfig : ObservableValidator
         EnableWheelZoom = true;
         WheelZoomMaxDelta = DefaultWheelZoomMaxDelta;
         AllowDragOutsideWindow = true;
+        UseFastOpenMap = false;
         EnableParallelMiniMapLocate = true;
         DebugProbeMode = false;
         CostSwitchAreaMs = DefaultCostSwitchAreaMs;

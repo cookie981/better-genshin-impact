@@ -1,14 +1,20 @@
+using BetterGenshinImpact.GameTask.Common;
+using BetterGenshinImpact.GameTask.Runtime;
 using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-using BetterGenshinImpact.GameTask.Common;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
+/// <summary>
+/// 高精度短延时辅助器：
+/// &lt; 15 ms 绕过 Windows 默认 ~15.6ms 系统计时器精度限制（使用 Stopwatch + SpinWait）；
+/// &gt;= 15 ms 使用宿主 <see cref="GameRuntimeExtensions.Delay"/> 避免空占 CPU。
+/// </summary>
 internal static class PreciseDelayHelper
 {
-    public static async Task DelayAsync(int ms, CancellationToken ct)
+    public static async Task DelayAsync(GameRuntime runtime, int ms, CancellationToken ct)
     {
         if (ms <= 0)
         {

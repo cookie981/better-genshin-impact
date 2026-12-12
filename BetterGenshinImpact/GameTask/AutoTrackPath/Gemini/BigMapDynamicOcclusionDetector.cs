@@ -5,16 +5,16 @@ using System.Collections.Immutable;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
-internal readonly record struct OffScreenIndicator1080(
+public readonly record struct OffScreenIndicator1080(
     double X, double Y, bool IsHorizontalRail, int GoldPx, double HalfSpanAlongRail1080);
 
-internal sealed record DynamicBigMapOcclusions(
+public sealed record DynamicBigMapOcclusions(
     ImmutableArray<OffScreenIndicator1080> Indicators, bool HasJoinWorldBanner)
 {
     public static DynamicBigMapOcclusions Empty { get; } = new([], false);
 }
 
-internal static class BigMapDynamicOcclusionDetector
+public static class BigMapDynamicOcclusionDetector
 {
     public const int RailLeft1080 = 142;
     public const int RailRight1080 = 1776;
@@ -22,7 +22,7 @@ internal static class BigMapDynamicOcclusionDetector
     public const int RailBottom1080 = 956;
     public const double ClickIndicatorRadius1080 = 66.0;
     public const double DragIndicatorRadius1080 = 76.0;
-    public static readonly GeminiClickSafeZone.DangerRect JoinWorldBannerRect = new(670, 15, 585, 120);
+    public static readonly TeleportClickSafeZone.DangerRect JoinWorldBannerRect = new(670, 15, 585, 120);
 
     private static readonly ImmutableArray<(int X, int Y)> DarkRingSamples = CreateDarkRingSamples();
 
@@ -33,19 +33,19 @@ internal static class BigMapDynamicOcclusionDetector
     internal static DynamicBigMapOcclusions? DetectFrame(Mat? srcMat)
     {
         if (srcMat is not { IsDisposed: false } || srcMat.Empty()
-            || !GeminiClickSafeZone.IsStandard16By9(srcMat.Width, srcMat.Height))
+            || !TeleportClickSafeZone.IsStandard16By9(srcMat.Width, srcMat.Height))
         {
             return null;
         }
 
         var mat = srcMat;
         var type = mat.Type();
-        double scaleX = mat.Width / GeminiClickSafeZone.ScreenWidth1080;
-        double scaleY = mat.Height / GeminiClickSafeZone.ScreenHeight1080;
+        double scaleX = mat.Width / TeleportClickSafeZone.ScreenWidth1080;
+        double scaleY = mat.Height / TeleportClickSafeZone.ScreenHeight1080;
         if (type == MatType.CV_8UC3)
         {
             var pixels = mat.GetGenericIndexer<Vec3b>();
-            return DetectPixels((y, x) => pixels[y, x], TryGetContiguousBytes(mat), mat.Width, 3, scaleX, scaleY);
+            return DetectPixels((y, x) => pixels[y, x], mat.AsSpan<byte>(), mat.Width, 3, scaleX, scaleY);
         }
 
         if (type != MatType.CV_8UC4)
@@ -58,23 +58,7 @@ internal static class BigMapDynamicOcclusionDetector
         {
             var pixel = bgra[y, x];
             return new Vec3b(pixel.Item0, pixel.Item1, pixel.Item2);
-        }, TryGetContiguousBytes(mat), mat.Width, 4, scaleX, scaleY);
-    }
-
-    private static unsafe ReadOnlySpan<byte> TryGetContiguousBytes(Mat mat)
-    {
-        if (!mat.IsContinuous() || mat.Data == IntPtr.Zero)
-        {
-            return default;
-        }
-
-        long totalBytes = mat.Total() * mat.ElemSize();
-        if (totalBytes <= 0 || totalBytes > int.MaxValue)
-        {
-            return default;
-        }
-
-        return new ReadOnlySpan<byte>((void*)mat.Data, (int)totalBytes);
+        }, mat.AsSpan<byte>(), mat.Width, 4, scaleX, scaleY);
     }
 
     public static bool NeedsDynamicCheck1080(double x1080, double y1080, double marginPx = 8.0)
@@ -135,7 +119,7 @@ internal static class BigMapDynamicOcclusionDetector
             return null;
         }
 
-        var (x, y) = GeminiClickSafeZone.PredictScreenPoint1080(
+        var (x, y) = TeleportClickSafeZone.PredictScreenPoint1080(
             playerWorldPos.X, playerWorldPos.Y, mapCenterWorld.X, mapCenterWorld.Y, mapScaleFactor, zoomLevel, mapName);
         double dx = x - 960;
         double dy = y - 540;
@@ -196,6 +180,7 @@ internal static class BigMapDynamicOcclusionDetector
             for (int y = yStart; y <= yEnd; y += 2)
             {
                 int srcY = (int)(y * scaleY);
+                // 连续帧的热扫描直接读行字节，带步幅的 ROI 回退到 OpenCV 索引器。
                 var row = contiguousPixels.IsEmpty ? default : contiguousPixels.Slice(srcY * rowBytes, rowBytes);
                 for (int x = xStart; x <= xEnd; x += 2)
                 {

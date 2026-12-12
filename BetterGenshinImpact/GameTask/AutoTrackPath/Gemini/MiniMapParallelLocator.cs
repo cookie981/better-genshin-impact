@@ -1,45 +1,63 @@
-using System;
-using System.Diagnostics;
-using System.Threading;
-using System.Threading.Tasks;
+using BetterGenshinImpact.GameTask.AutoGeniusInvokation.Exception;
 using BetterGenshinImpact.GameTask.Common;
 using BetterGenshinImpact.GameTask.Common.BgiVision;
 using BetterGenshinImpact.GameTask.Common.Element.Assets;
 using BetterGenshinImpact.GameTask.Common.Map.Maps;
 using BetterGenshinImpact.GameTask.Common.Map.Maps.Base;
+using BetterGenshinImpact.GameTask.Runtime;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
+using System;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
 internal sealed record MiniMapLocateResult(
     Point2f GenshinPos,
-    Point2f ImagePos,
-    bool UsedNavPrior,
-    double? NavCacheAgeMs,
     bool NearEdge,
     double ElapsedMs,
     bool UsedGlobalMatch = false);
 
+/// <summary>
+/// L1 并行小地图定位器：
+/// 在按 M 打开大地图之前截取主界面小地图区域副本，仅在有新鲜宿主导航先验时执行 ~15ms 局部模板匹配，
+/// 与开图动画并行（不走 ~1.3s 无先验全局模板匹配，避免阻塞开图；并过滤空白渐入帧）。
+/// </summary>
 internal static class MiniMapParallelLocator
 {
-    private const double NavPriorMaxAgeMs = 10000.0;
-    private const double EdgeMarginRatio = 0.08;
-    private const double BlankMiniMapMinStdDev = 12.0;
-    private const double LastLandingMaxDriftGenshin = 65.0;
+    private const double NavPriorMaxAgeMs = 10_000d;
+    private const double EdgeMarginRatio = 0.08d;
+    private const double BlankMiniMapMinStdDev = 12.0d;
 
+    /// <summary>
+    /// 有新鲜导航先验才截图：若已在大地图则标记并退出；若在主界面则启动后台定位。
+    /// </summary>
     public static Task<MiniMapLocateResult?>? TryStartBeforeOpenMap(
+        GameRuntime runtime,
         GeminiTeleportAssets assets,
         string mapName,
         string mapMatchingMethod,
         ILogger logger,
+        CancellationToken ct,
         out bool alreadyInBigMap)
     {
+        ct.ThrowIfCancellationRequested();
         alreadyInBigMap = false;
-        Mat? capturedMini = null;
+        Mat? miniMapCopy = null;
+        Point2f navImg;
+        double navAgeMs;
+        SceneBaseMapByTemplateMatch sceneMap;
+
         try
         {
-            NavigationPositionCache.InvalidateIfRuntimeChanged(TaskContext.Instance().GameHandle);
+            NavigationPositionCache.InvalidateIfRuntimeChanged(runtime);
+            if (!NavigationPositionCache.TryGetNavImagePrior(NavPriorMaxAgeMs, out navImg, out navAgeMs))
+            {
+                return null;
+            }
+
             using var ra = TaskControl.CaptureToRectArea();
             using var scaleBtn = ra.Find(assets.MapScaleButtonRo);
             if (scaleBtn.IsExist())
@@ -48,119 +66,84 @@ internal static class MiniMapParallelLocator
                 return null;
             }
 
-            if (!Bv.IsInMainUi(ra))
+            if (!Bv.IsInMainUi(ra)
+                || MapManager.GetMap(mapName, mapMatchingMethod) is not SceneBaseMapByTemplateMatch templateMap
+                || !IsPointWithinMapBounds(navImg, templateMap.MapSize)
+                || navImg.X <= 1
+                || navImg.Y <= 1)
             {
                 return null;
             }
 
-            var miniRect = MapAssets.Get(ra).MimiMapRect;
-            var x = Math.Clamp(miniRect.X, 0, Math.Max(0, ra.SrcMat.Cols - 1));
-            var y = Math.Clamp(miniRect.Y, 0, Math.Max(0, ra.SrcMat.Rows - 1));
-            var w = Math.Clamp(miniRect.Width, 0, ra.SrcMat.Cols - x);
-            var h = Math.Clamp(miniRect.Height, 0, ra.SrcMat.Rows - y);
+            sceneMap = templateMap;
+            Rect miniRect = MapAssets.Get(ra).MimiMapRect;
+            int x = Math.Clamp(miniRect.X, 0, Math.Max(0, ra.SrcMat.Cols - 1));
+            int y = Math.Clamp(miniRect.Y, 0, Math.Max(0, ra.SrcMat.Rows - 1));
+            int w = Math.Clamp(miniRect.Width, 0, ra.SrcMat.Cols - x);
+            int h = Math.Clamp(miniRect.Height, 0, ra.SrcMat.Rows - y);
             if (w < 32 || h < 32)
             {
                 return null;
             }
 
-            using var cropped = new Mat(ra.SrcMat, new Rect(x, y, w, h));
-            capturedMini = cropped.Clone();
+            using var sub = new Mat(ra.SrcMat, new Rect(x, y, w, h));
+            miniMapCopy = sub.Clone();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
         {
-            capturedMini?.Dispose();
             logger.LogDebug(ex, "[GeminiLocate] 开图前小地图截图失败，跳过 L1 并行定位");
             return null;
         }
 
-        var miniMat = capturedMini;
+        Mat capturedMini = miniMapCopy;
+        // 即使在线程池排队期间取消，也要进入任务释放截取副本。
         return Task.Run(() =>
         {
             var sw = Stopwatch.StartNew();
             try
             {
-                using (miniMat)
+                using (capturedMini)
                 {
-                    Cv2.MeanStdDev(miniMat, out _, out var stdDev);
-                    if ((stdDev.Val0 + stdDev.Val1 + stdDev.Val2) / 3.0 < BlankMiniMapMinStdDev)
+                    ct.ThrowIfCancellationRequested();
+                    // 空白雾帧/黑屏渐入保护：若小地图方差过低（< 12.0），直接放弃以免模板匹配漂移
+                    Cv2.MeanStdDev(capturedMini, out _, out var stdDev);
+                    double avgStdDev = (stdDev.Val0 + stdDev.Val1 + stdDev.Val2) / 3.0d;
+                    if (avgStdDev < BlankMiniMapMinStdDev)
                     {
                         return null;
                     }
 
-                    var map = MapManager.GetMap(mapName, mapMatchingMethod);
-                    if (map is not SceneBaseMapByTemplateMatch templateMap)
+                    ct.ThrowIfCancellationRequested();
+                    Point2f imgPos = sceneMap.GetMiniMapPosition(capturedMini, navImg.X, navImg.Y, rank: 0);
+                    ct.ThrowIfCancellationRequested();
+                    if (!IsPointWithinMapBounds(imgPos, sceneMap.MapSize))
                     {
                         return null;
                     }
 
-                    var scene = map as SceneBaseMap;
-                    var usedNavPrior = false;
-                    double? navCacheAgeMs = null;
-                    Point2f? lastLandingPrior = null;
-                    Point2f imgPos = default;
-
-                    if (NavigationPositionCache.TryGetNavImagePrior(NavPriorMaxAgeMs, out var navImgPos, out var ageMs))
+                    if (!IsLocalMatchDisplacementPlausible(navImg, imgPos, navAgeMs))
                     {
-                        if (scene != null && IsPointWithinMapBounds(navImgPos, scene.MapSize) && navImgPos.X > 1f && navImgPos.Y > 1f)
-                        {
-                            usedNavPrior = true;
-                            navCacheAgeMs = ageMs;
-                            imgPos = templateMap.GetMiniMapPosition(miniMat, navImgPos.X, navImgPos.Y, rank: 0);
-                            if (imgPos != default
-                                && (!IsPointWithinMapBounds(imgPos, scene.MapSize)
-                                    || !IsLocalMatchDisplacementPlausible(navImgPos, imgPos, ageMs)))
-                            {
-                                logger.LogDebug(
-                                    "[GeminiLocate] L1 局部匹配位移过大，先验={Prior}、命中={Match}、缓存年龄={AgeMs:0}ms、位移上限={MaxJump:0}px",
-                                    navImgPos, imgPos, ageMs, GetMaxLocalJumpImagePx(ageMs));
-                                return null;
-                            }
-                        }
+                        logger.LogDebug(
+                            "[GeminiLocate] L1 局部匹配位移过大，先验={Prior}、命中={Match}、缓存年龄={AgeMs:0}ms、位移上限={MaxJump:0}px",
+                            navImg, imgPos, navAgeMs, GetMaxLocalJumpImagePx(navAgeMs));
+                        return null;
                     }
 
-                    if (imgPos == default && scene != null && NavigationPositionCache.TryGetLastLandingGenshinPrior(mapName, out var genshinPrior))
-                    {
-                        var priorImg = scene.ConvertGenshinMapCoordinatesToImageCoordinates(genshinPrior);
-                        if (float.IsFinite(priorImg.X) && float.IsFinite(priorImg.Y) && priorImg.X > 1f && priorImg.Y > 1f && IsPointWithinMapBounds(priorImg, scene.MapSize))
-                        {
-                            usedNavPrior = false;
-                            navCacheAgeMs = null;
-                            lastLandingPrior = genshinPrior;
-                            imgPos = templateMap.GetMiniMapPosition(miniMat, priorImg.X, priorImg.Y, rank: 0);
-                        }
-                    }
-
-                    if (imgPos == default || !float.IsFinite(imgPos.X) || !float.IsFinite(imgPos.Y))
+                    var genshinNullable = sceneMap.ConvertImageCoordinatesToGenshinMapCoordinates(imgPos);
+                    if (genshinNullable is not Point2f genshinPos
+                        || !float.IsFinite(genshinPos.X)
+                        || !float.IsFinite(genshinPos.Y))
                     {
                         return null;
                     }
 
-                    if (scene != null && !IsPointWithinMapBounds(imgPos, scene.MapSize))
-                    {
-                        return null;
-                    }
-
-                    var genshinOpt = map.ConvertImageCoordinatesToGenshinMapCoordinates(imgPos);
-                    if (genshinOpt is not { } genshinPos || !float.IsFinite(genshinPos.X) || !float.IsFinite(genshinPos.Y))
-                    {
-                        return null;
-                    }
-
-                    if (lastLandingPrior is { } landing)
-                    {
-                        var dx = genshinPos.X - landing.X;
-                        var dy = genshinPos.Y - landing.Y;
-                        if (Math.Sqrt(dx * dx + dy * dy) > LastLandingMaxDriftGenshin)
-                        {
-                            return null;
-                        }
-                    }
-
-                    var nearEdge = scene != null && IsNearMapEdge(scene, imgPos);
-                    return new MiniMapLocateResult(genshinPos, imgPos, usedNavPrior, navCacheAgeMs, nearEdge, sw.Elapsed.TotalMilliseconds);
+                    return new MiniMapLocateResult(
+                        genshinPos,
+                        IsNearMapEdge(sceneMap, imgPos),
+                        sw.Elapsed.TotalMilliseconds);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException and not NormalEndException)
             {
                 logger.LogDebug(ex, "[GeminiLocate] L1 小地图并行定位异常");
                 return null;
@@ -168,31 +151,25 @@ internal static class MiniMapParallelLocator
         });
     }
 
+    /// <summary>
+    /// 等待后台小地图任务结束并返回结果；即使触发 softTimeout 也继续等待至任务退出，
+    /// 确保不会在 <c>Tp()</c> 返回后仍残留后台任务与宿主导航竞争 <c>SceneBaseMapByTemplateMatch.PrevSuccessResult</c>。
+    /// </summary>
     public static async Task<MiniMapLocateResult?> AwaitSafelyAsync(
         Task<MiniMapLocateResult?>? task,
         int extraWaitBudgetMs,
         ILogger logger,
         CancellationToken ct)
     {
-        if (task == null)
+        if (task is null)
         {
+            ct.ThrowIfCancellationRequested();
             return null;
         }
 
-        if (!task.IsCompleted && extraWaitBudgetMs > 0)
+        if (!task.IsCompleted && extraWaitBudgetMs > 0 && !ct.IsCancellationRequested)
         {
-            var delay = Task.Delay(extraWaitBudgetMs, ct);
-            if (await Task.WhenAny(task, delay) == delay)
-            {
-                try
-                {
-                    await delay;
-                }
-                catch (OperationCanceledException)
-                {
-                    // 取消只结束宽限等待，下面仍需等定位任务退出。
-                }
-            }
+            await Task.WhenAny(task, Task.Delay(extraWaitBudgetMs, ct));
         }
 
         if (!task.IsCompleted)
@@ -200,7 +177,9 @@ internal static class MiniMapParallelLocator
             logger.LogDebug("[GeminiLocate] L1 小地图仍在收尾，同步等待其安全退出避免状态竞争");
         }
 
-        return await task;
+        var result = await task;
+        ct.ThrowIfCancellationRequested();
+        return result;
     }
 
     internal static double GetMaxLocalJumpImagePx(double navAgeMs)
@@ -208,18 +187,16 @@ internal static class MiniMapParallelLocator
 
     internal static bool IsLocalMatchDisplacementPlausible(Point2f navImg, Point2f matchedImg, double navAgeMs)
     {
-        var dx = matchedImg.X - navImg.X;
-        var dy = matchedImg.Y - navImg.Y;
-        var dist = Math.Sqrt(dx * dx + dy * dy);
+        double dx = matchedImg.X - navImg.X;
+        double dy = matchedImg.Y - navImg.Y;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
         return double.IsFinite(dist) && dist <= GetMaxLocalJumpImagePx(navAgeMs);
     }
 
     private static bool IsPointWithinMapBounds(Point2f imgPos, Size mapSize)
-    {
-        return mapSize.Width > 0 && mapSize.Height > 0
-            && imgPos.X > 0f && imgPos.Y > 0f
-            && imgPos.X < mapSize.Width && imgPos.Y < mapSize.Height;
-    }
+        => mapSize.Width > 0 && mapSize.Height > 0
+           && imgPos.X > 0 && imgPos.Y > 0
+           && imgPos.X < mapSize.Width && imgPos.Y < mapSize.Height;
 
     private static bool IsNearMapEdge(SceneBaseMap map, Point2f imgPos)
     {
@@ -228,11 +205,11 @@ internal static class MiniMapParallelLocator
             return false;
         }
 
-        var marginX = map.MapSize.Width * EdgeMarginRatio;
-        var marginY = map.MapSize.Height * EdgeMarginRatio;
-        return imgPos.X < marginX
-            || imgPos.X > map.MapSize.Width - marginX
-            || imgPos.Y < marginY
-            || imgPos.Y > map.MapSize.Height - marginY;
+        double mx = map.MapSize.Width * EdgeMarginRatio;
+        double my = map.MapSize.Height * EdgeMarginRatio;
+        return imgPos.X < mx
+               || imgPos.X > map.MapSize.Width - mx
+               || imgPos.Y < my
+               || imgPos.Y > map.MapSize.Height - my;
     }
 }

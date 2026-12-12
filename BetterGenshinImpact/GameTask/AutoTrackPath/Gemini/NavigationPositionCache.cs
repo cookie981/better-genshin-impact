@@ -1,58 +1,42 @@
-using System;
 using BetterGenshinImpact.Helpers.Extensions;
 using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.Mvvm.Messaging.Messages;
 using OpenCvSharp;
+using System;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
+/// <summary>
+/// 订阅宿主 <c>NavigationInstance</c> 广播的 <c>SendCurrentPosition</c>，供 L1 和 L2 局部定位使用。
+/// </summary>
 internal static class NavigationPositionCache
 {
     private static readonly object NavLock = new();
-    private static readonly object LandingLock = new();
     private static readonly object MessengerRecipient = new();
 
     private static Point2f _navImagePos;
     private static DateTime _navTimestampUtc = DateTime.MinValue;
-    private static nint _lastGameHandle;
-
-    private static Point2f? _lastLandingGenshin;
-    private static string? _lastLandingMapName;
-    private static DateTime _lastLandingTimestampUtc = DateTime.MinValue;
-    private static string? _lastSuccessfulTeleportMapName;
-
-    public static string? LastSuccessfulTeleportMapName
-    {
-        get
-        {
-            lock (LandingLock)
-            {
-                return _lastSuccessfulTeleportMapName;
-            }
-        }
-    }
+    private static WeakReference<object>? _lastRuntime;
 
     static NavigationPositionCache()
     {
-        WeakReferenceMessenger.Default.Register<PropertyChangedMessage<object>>(
-            MessengerRecipient,
-            static (_, msg) =>
+        WeakReferenceMessenger.Default.Register<PropertyChangedMessage<object>>(MessengerRecipient, static (_, msg) =>
+        {
+            if (msg.PropertyName == "SendCurrentPosition"
+                && msg.NewValue is Point2f p
+                && !p.IsEmpty()
+                && float.IsFinite(p.X)
+                && float.IsFinite(p.Y)
+                && p.X > 0
+                && p.Y > 0)
             {
-                if (msg.PropertyName == "SendCurrentPosition"
-                    && msg.NewValue is Point2f pos
-                    && !pos.IsEmpty()
-                    && float.IsFinite(pos.X)
-                    && float.IsFinite(pos.Y)
-                    && pos.X > 0f
-                    && pos.Y > 0f)
+                lock (NavLock)
                 {
-                    lock (NavLock)
-                    {
-                        _navImagePos = pos;
-                        _navTimestampUtc = DateTime.UtcNow;
-                    }
+                    _navImagePos = p;
+                    _navTimestampUtc = DateTime.UtcNow;
                 }
-            });
+            }
+        });
     }
 
     public static void Invalidate()
@@ -64,41 +48,44 @@ internal static class NavigationPositionCache
         }
     }
 
-    public static bool InvalidateIfRuntimeChanged(nint gameHandle)
+    public static bool InvalidateIfRuntimeChanged(object? runtimeToken)
     {
-        if (gameHandle == IntPtr.Zero)
+        if (runtimeToken is null)
         {
             return false;
         }
 
         lock (NavLock)
         {
-            if (_lastGameHandle == IntPtr.Zero)
+            if (_lastRuntime is null)
             {
-                _lastGameHandle = gameHandle;
+                _lastRuntime = new WeakReference<object>(runtimeToken);
                 return false;
             }
 
-            if (_lastGameHandle == gameHandle)
+            if (_lastRuntime.TryGetTarget(out var lastRuntime) && ReferenceEquals(lastRuntime, runtimeToken))
             {
                 return false;
             }
 
             _navImagePos = default;
             _navTimestampUtc = DateTime.MinValue;
-            _lastGameHandle = gameHandle;
+            _lastRuntime.SetTarget(runtimeToken);
             return true;
         }
     }
 
+    /// <summary>
+    /// 读取新鲜的导航小地图图像坐标先验（来自 <c>NavigationInstance</c> 广播）。
+    /// </summary>
     public static bool TryGetNavImagePrior(double maxAgeMs, out Point2f imagePos, out double ageMs)
     {
         lock (NavLock)
         {
-            if (_navTimestampUtc != DateTime.MinValue && _navImagePos.X > 0f && _navImagePos.Y > 0f)
+            if (_navTimestampUtc != DateTime.MinValue && _navImagePos.X > 0 && _navImagePos.Y > 0)
             {
                 ageMs = (DateTime.UtcNow - _navTimestampUtc).TotalMilliseconds;
-                if (ageMs >= 0.0 && ageMs <= maxAgeMs)
+                if (ageMs >= 0 && ageMs <= maxAgeMs)
                 {
                     imagePos = _navImagePos;
                     return true;
@@ -109,42 +96,5 @@ internal static class NavigationPositionCache
         imagePos = default;
         ageMs = double.PositiveInfinity;
         return false;
-    }
-
-    public static void RecordTeleportSuccess(string mapName, Point2f landedGenshin)
-    {
-        lock (LandingLock)
-        {
-            _lastSuccessfulTeleportMapName = mapName;
-            _lastLandingMapName = mapName;
-            _lastLandingGenshin = landedGenshin;
-            _lastLandingTimestampUtc = DateTime.UtcNow;
-        }
-    }
-
-    public static bool TryGetLastLandingGenshinPrior(string mapName, out Point2f genshinPos)
-    {
-        lock (LandingLock)
-        {
-            if (_lastLandingGenshin is { } landed
-                && string.Equals(_lastLandingMapName, mapName, StringComparison.Ordinal)
-                && float.IsFinite(landed.X)
-                && float.IsFinite(landed.Y))
-            {
-                genshinPos = landed;
-                return true;
-            }
-        }
-
-        genshinPos = default;
-        return false;
-    }
-
-    public static void ResetLastSuccessfulTeleportMap()
-    {
-        lock (LandingLock)
-        {
-            _lastSuccessfulTeleportMapName = null;
-        }
     }
 }

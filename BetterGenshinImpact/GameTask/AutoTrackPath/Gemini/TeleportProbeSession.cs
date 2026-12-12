@@ -1,7 +1,7 @@
+using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using Microsoft.Extensions.Logging;
 
 namespace BetterGenshinImpact.GameTask.AutoTrackPath.Gemini;
 
@@ -139,22 +139,22 @@ internal sealed class TeleportProbeSession
             return;
         }
 
-        var totalMs = _totalSw.Elapsed.TotalMilliseconds;
-        var openMs = _bigMapReadyTicks > 0
+        double totalMs = _totalSw.Elapsed.TotalMilliseconds;
+        double openMs = _bigMapReadyTicks > 0
             ? _bigMapReadyTicks * 1000.0 / Stopwatch.Frequency
             : 0;
-        var locateMs = _locatedTicks > 0 && _locatedTicks >= _bigMapReadyTicks
+        double locateMs = _locatedTicks > 0 && _locatedTicks >= _bigMapReadyTicks
             ? (_locatedTicks - _bigMapReadyTicks) * 1000.0 / Stopwatch.Frequency
             : 0;
-        var actionMs = _actionEndTicks > 0
+        double actionMs = _actionEndTicks > 0
             ? _actionEndTicks * 1000.0 / Stopwatch.Frequency
             : totalMs;
 
-        var zoomInfo = _zoomMethods is not { Count: > 0 }
+        string zoomInfo = _zoomMethods is not { Count: > 0 }
             ? "0"
             : $"{_zoomMethods.Count}({string.Join("+", _zoomMethods)})";
-        var miniMs = _miniMapElapsedMs is double mm ? $"{mm:0}ms" : "-";
 
+        string miniMs = _miniMapElapsedMs is double mm ? $"{mm:0}ms" : "-";
         _logger.LogInformation(
             "[GeminiProbe] map={Map} area={Area} open={Open:0}ms locate={Locate:0}ms pos={Pos}({MiniMs}) plan={Plan}(est={Est:0}ms) zoom={Zoom} drag={Drag} switch={Switch} action={Action:0}ms total={Total:0}ms ok={Ok}",
             _mapName,

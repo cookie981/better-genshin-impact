@@ -128,6 +128,19 @@
                         <ColumnDefinition Width="180" />
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Margin="0,0,24,0">
+                        <TextBlock Text="快速开图（多键连按 + 派蒙检测）" TextWrapping="Wrap" />
+                        <TextBlock Text="按 M 时同时发送聊天空格与地图键，按派蒙出现判定开图完成，比轮询更快；失败会自动回退" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
+                                   Foreground="{DynamicResource TextFillColorTertiaryBrush}" />
+                    </StackPanel>
+                    <ui:ToggleSwitch Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right" IsChecked="{Binding UseFastOpenMap, Mode=TwoWay}" />
+                </Grid>
+
+                <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="180" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,24,0">
                         <TextBlock Text="开图前小地图并行定位" TextWrapping="Wrap" />
                         <TextBlock Text="按 M 开图前同步后台识别小地图，与开图动画重叠隐藏定位耗时" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"
                                    Foreground="{DynamicResource TextFillColorTertiaryBrush}" />

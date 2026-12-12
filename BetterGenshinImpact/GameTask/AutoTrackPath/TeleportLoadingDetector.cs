@@ -31,6 +31,49 @@ internal static class TeleportLoadingDetector
     private const int RoiH1080P = 540;
 
     /// <summary>
+    /// 计算中央 ROI 的加权亮度均值（0~255）。传入的 scale 为相对 1080P 的缩放比例。
+    /// </summary>
+    public static double ComputeCenterLuminance(Mat bgr, double scale)
+    {
+        if (bgr == null || bgr.Empty())
+        {
+            return 0.0;
+        }
+
+        int x = Math.Clamp((int)(RoiX1080P * scale), 0, Math.Max(0, bgr.Width - 1));
+        int y = Math.Clamp((int)(RoiY1080P * scale), 0, Math.Max(0, bgr.Height - 1));
+        int w = Math.Min((int)(RoiW1080P * scale), bgr.Width - x);
+        int h = Math.Min((int)(RoiH1080P * scale), bgr.Height - y);
+        if (w <= 0 || h <= 0)
+        {
+            return 0.0;
+        }
+
+        using var roi = new Mat(bgr, new Rect(x, y, w, h));
+        var mean = Cv2.Mean(roi);
+        return roi.Channels() == 1
+            ? mean.Val0
+            : 0.114 * mean.Val0 + 0.587 * mean.Val1 + 0.299 * mean.Val2;
+    }
+
+    /// <summary>
+    /// 按给定缩放比例换算 ROI 后判断是否处于过渡页。
+    /// </summary>
+    public static bool IsLoadingScreen(Mat bgr, double scale)
+    {
+        if (bgr == null || bgr.Empty())
+        {
+            return false;
+        }
+
+        int x = (int)(RoiX1080P * scale);
+        int y = (int)(RoiY1080P * scale);
+        int w = (int)(RoiW1080P * scale);
+        int h = (int)(RoiH1080P * scale);
+        return IsLoadingScreen(bgr, x, y, w, h);
+    }
+
+    /// <summary>
     /// 生产入口：自动按当前分辨率换算 ROI。
     /// </summary>
     public static bool IsLoadingScreen(Mat bgr)
