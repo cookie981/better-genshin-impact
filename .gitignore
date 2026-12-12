@@ -77,3 +77,6 @@ BetterGenshinImpact/GameTask/AutoPick/Assets/莫版模板/templates.json
 
 # 用户额外莫版模板（仅 readme.md 入库，PNG 由用户自备）
 BetterGenshinImpact/User/mojang_templates/**/*.png
+
+# 插件仓库构建输出
+artifacts/
